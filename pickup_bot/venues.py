@@ -1,4 +1,31 @@
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
+
+
+def normalize_venue_name(value: str) -> str:
+    name = " ".join(value.split())
+    if not 1 <= len(name) <= 120 or not name.isprintable() or name.lower().startswith(("https://", "http://")):
+        raise ValueError("Нужно название площадки длиной от 1 до 120 символов.")
+    return name
+
+
+def place_name_from_maps_url(url: str) -> str | None:
+    url = normalize_maps_url(url)
+    parts = urlsplit(url)
+    if parts.hostname not in {"google.com", "www.google.com", "maps.google.com"}:
+        return None
+    path = parts.path
+    if not path.startswith("/maps/place/"):
+        return None
+    try:
+        value = unquote_plus(path[len("/maps/place/"):].split("/", 1)[0], errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if value.startswith("@"):
+        return None
+    try:
+        return normalize_venue_name(value)
+    except ValueError:
+        return None
 
 
 def normalize_maps_url(value: str) -> str:

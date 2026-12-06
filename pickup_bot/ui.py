@@ -4,6 +4,7 @@ import re
 import time
 from dataclasses import replace
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
@@ -16,6 +17,7 @@ from .creation import close_draft, make_creation_router
 from .domain import announcement
 from .keyboards import BACK, HOME, kb
 from .repository import SQLiteRepository
+from .venue_names import VenueNameResolver, enrich_game_venues
 
 GAME_ID = re.compile(r"[a-f0-9]{16}")
 
@@ -27,11 +29,13 @@ def make_router():
     private.message.filter(F.chat.type == ChatType.PRIVATE)
     private.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
 
-    async def card(message, game_id, viewer_id, repo, timezone):
+    async def card(message: Message, game_id: str, viewer_id: int, repo: SQLiteRepository,
+                   timezone: ZoneInfo, venue_resolver: VenueNameResolver | None) -> None:
         game = await asyncio.to_thread(repo.get, game_id)
         if not game:
             await message.answer("Эта заявка не найдена.", reply_markup=HOME)
             return
+        game, = await enrich_game_venues([game], repo, venue_resolver)
         mine, people, delivery = await asyncio.to_thread(repo.details, game_id, viewer_id)
         owner = viewer_id == game.owner_id
         open_by_time = game.starts_at > time.time()
@@ -46,6 +50,7 @@ def make_router():
         body = html.escape(announcement(display, timezone))
         participants = None
         if owner:
+            body += "\n\nТы организатор этой игры."
             if people:
                 participants = "Записались через бота:\n" + "\n".join(
                     f'• <a href="tg://user?id={uid}">{html.escape(name)}</a>'
@@ -57,18 +62,19 @@ def make_router():
                     f" Ошибок доставки или обновления: {delivery['failed']}."
                 )
         elif mine:
-            body += "\n\nТы в списке записи."
+            body += "\n\nТы участник этой игры."
         await message.answer(body, parse_mode="HTML", reply_markup=kb(*rows, BACK))
         if participants:
             await message.answer(participants, parse_mode="HTML")
 
     @private.message(CommandStart())
-    async def start(m: Message, command: CommandObject, repo: SQLiteRepository, timezone, state: FSMContext):
+    async def start(m: Message, command: CommandObject, repo: SQLiteRepository, timezone: ZoneInfo, state: FSMContext,
+                    venue_resolver: VenueNameResolver | None):
         await state.clear()
         await m.answer("Меню", reply_markup=ReplyKeyboardRemove())
         arg = command.args or ""
         if arg.startswith("g_") and GAME_ID.fullmatch(arg[2:]):
-            await card(m, arg[2:], m.from_user.id, repo, timezone)
+            await card(m, arg[2:], m.from_user.id, repo, timezone, venue_resolver)
         else:
             await m.answer("Подберём недостающих игроков на пиклбол.", reply_markup=HOME)
 
@@ -89,14 +95,17 @@ def make_router():
         await close_draft(q.message, state)
 
     @private.callback_query(F.data.regexp(r"^events:\d{1,6}$"))
-    async def events(q: CallbackQuery, repo: SQLiteRepository, timezone):
+    async def events(q: CallbackQuery, repo: SQLiteRepository, timezone: ZoneInfo,
+                     venue_resolver: VenueNameResolver | None):
+        await q.answer()
         offset = int(q.data.split(":")[1])
         games = await asyncio.to_thread(repo.upcoming, int(time.time()), offset)
+        page_games = await enrich_game_venues(games[:8], repo, venue_resolver)
         rows = []
-        for game in games[:8]:
+        for game in page_games:
             when = datetime.fromtimestamp(game.starts_at, timezone).strftime("%d.%m %H:%M")
             status = f"мест: {game.available}" if game.available else "состав набран"
-            venue = game.venue.splitlines()[0][:24]
+            venue = game.venue_title[:24]
             rows.append(((f"{when} · {venue} · {game.level[:16]} · {status}", f"view:{game.id}"),))
         navigation = []
         if offset:
@@ -105,23 +114,43 @@ def make_router():
             navigation.append(("Далее →", f"events:{offset + 8}"))
         if navigation:
             rows.append(tuple(navigation))
-        await q.answer()
         await q.message.answer("Актуальные игры:" if games else "Предстоящих игр пока нет.",
                                reply_markup=kb(*rows, BACK))
 
     @private.callback_query(F.data == "mine")
-    async def my_games(q: CallbackQuery, repo: SQLiteRepository, timezone):
-        games = await asyncio.to_thread(repo.my_games, q.from_user.id)
-        rows = []
-        for item in games:
-            when = datetime.fromtimestamp(item.starts_at, timezone).strftime("%d.%m %H:%M")
-            rows.append(((f"{when} · {item.venue[:32]}", f"view:{item.id}"),))
+    async def choose_my_role(q: CallbackQuery):
         await q.answer()
-        await q.message.answer("Мои последние игры:" if rows else "Здесь пока пусто.",
+        await q.message.answer("Какие игры показать?", reply_markup=kb(
+            (("🎯 Я организую", "mine:organizer:0"),),
+            (("🏓 Я участвую", "mine:participant:0"),), BACK,
+        ))
+
+    @private.callback_query(F.data.regexp(r"^mine:(organizer|participant):\d{1,6}$"))
+    async def my_games(q: CallbackQuery, repo: SQLiteRepository, timezone: ZoneInfo,
+                       venue_resolver: VenueNameResolver | None):
+        await q.answer()
+        _, role, page = q.data.split(":")
+        offset = int(page)
+        games = await asyncio.to_thread(repo.my_games, q.from_user.id, role, offset)
+        page_games = await enrich_game_venues(games[:8], repo, venue_resolver)
+        rows = []
+        for item in page_games:
+            when = datetime.fromtimestamp(item.starts_at, timezone).strftime("%d.%m %H:%M")
+            rows.append(((f"{when} · {item.venue_title[:40]}", f"view:{item.id}"),))
+        navigation = []
+        if offset:
+            navigation.append(("← Назад", f"mine:{role}:{max(0, offset - 8)}"))
+        if len(games) > 8:
+            navigation.append(("Далее →", f"mine:{role}:{offset + 8}"))
+        if navigation:
+            rows.append(tuple(navigation))
+        title = "Игры, которые я организую:" if role == "organizer" else "Игры, где я участник:"
+        await q.message.answer(title if games else title + "\nЗдесь пока пусто.",
                                reply_markup=kb(*rows, BACK))
 
     @private.callback_query(F.data.regexp(r"^(view|join|leave|askcancel|cancelgame):[a-f0-9]{16}$"))
-    async def game_action(q: CallbackQuery, repo: SQLiteRepository, timezone):
+    async def game_action(q: CallbackQuery, repo: SQLiteRepository, timezone: ZoneInfo,
+                          venue_resolver: VenueNameResolver | None):
         verb, game_id = q.data.split(":", 1)
         user = q.from_user
         if verb == "view":
@@ -151,7 +180,7 @@ def make_router():
                 "missing": "Заявка не найдена.",
             }
             await q.answer(messages[status], show_alert=True)
-        await card(q.message, game_id, user.id, repo, timezone)
+        await card(q.message, game_id, user.id, repo, timezone, venue_resolver)
 
     private.include_router(make_creation_router())
     fallback = Router()

@@ -11,7 +11,8 @@ def kb(*rows: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup:
 HOME = kb(
     (("➕ Создать игру", "new"),),
     (("📅 Актуальные игры", "events:0"),),
-    (("Мои игры", "mine"),),
+    (("🎯 Я организую", "mine:organizer:0"),),
+    (("🏓 Я участвую", "mine:participant:0"),),
     (("Подключить группу / тему", "connect"),),
 )
 BACK = (("В меню", "home"),)

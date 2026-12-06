@@ -17,6 +17,8 @@ from .domain import Game, announcement
 from .keyboards import ABORT, HOME, kb
 from .repository import SQLiteRepository
 from .scheduling import CANCEL, GameCalendar, end_times, start_times, time_keyboard
+from .venue_names import VenueNameResolver, ensure_venue_name
+from .venues import normalize_venue_name
 
 LEVELS = ("2.0–2.2", "2.3–2.6", "2.6–3.0", "3.0–3.5", "3.5–4.0", "4.0+")
 PAGE_SIZE = 8
@@ -28,7 +30,7 @@ class GameDraft(BaseModel):
     capacity: int = Field(ge=2, le=24, description="Максимальный состав игры, включая играющих и отдыхающих, в людях.")
     assembled: int = Field(ge=1, description="Число уже зарегистрированных вне бота участников, включая организатора.")
     level: str = Field(min_length=1, max_length=80, description="Выбранный диапазон уровня или собственный текст организатора.")
-    venue: str = Field(min_length=1, max_length=2200, description="Проверенная ссылка Google Maps и название, если площадка одобрена.")
+    venue: str = Field(min_length=1, max_length=2200, description="Название площадки из ссылки или от пользователя и проверенная ссылка Google Maps.")
     starts_at: int = Field(description="Начало игры, Unix-время в секундах, выбранное по местному времени Нячанга.")
     ends_at: int = Field(description="Окончание игры, Unix-время в секундах; может приходиться на следующий день.")
 
@@ -56,6 +58,7 @@ class Draft(StatesGroup):
     custom_level = State()
     venue = State()
     venue_url = State()
+    venue_name = State()
     day = State()
     start_time = State()
     end_time = State()
@@ -233,13 +236,34 @@ def make_creation_router() -> Router:
         await ask_day(q.message, state, timezone)
 
     @router.message(Draft.venue_url, F.text)
-    async def venue_link(m: Message, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo):
+    async def venue_link(m: Message, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo,
+                         venue_resolver: VenueNameResolver | None):
         try:
             venue = await asyncio.to_thread(repo.submit_venue, m.text, m.from_user.id)
         except ValueError as exc:
             await m.answer(str(exc), reply_markup=ABORT)
             return
-        await state.update_data(venue=venue.display)
+        name = venue.name or await ensure_venue_name(venue.url, repo, venue_resolver)
+        if name is None:
+            await state.update_data(unresolved_venue_id=venue.id)
+            await state.set_state(Draft.venue_name)
+            await m.answer("В этой ссылке не удалось определить название площадки. Как она называется?",
+                           reply_markup=ABORT)
+            return
+        await state.update_data(venue=f"{name}\n{venue.url}")
+        await ask_day(m, state, timezone)
+
+    @router.message(Draft.venue_name, F.text)
+    async def venue_name_text(m: Message, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo):
+        try:
+            name = normalize_venue_name(m.text)
+        except ValueError as exc:
+            await m.answer(str(exc), reply_markup=ABORT)
+            return
+        data = await state.get_data()
+        venue = await asyncio.to_thread(repo.venue, data["unresolved_venue_id"])
+        name = await asyncio.to_thread(repo.save_venue_name, venue.url, name)
+        await state.update_data(venue=f"{name}\n{venue.url}")
         await ask_day(m, state, timezone)
 
     @router.callback_query(Draft.day, SimpleCalendarCallback.filter())

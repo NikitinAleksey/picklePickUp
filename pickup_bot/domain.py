@@ -17,6 +17,27 @@ class Game:
     joined: int
     courts: int | None = None
     ends_at: int | None = None
+    venue_name: str | None = None
+
+    @property
+    def venue_url(self) -> str | None:
+        last_line = self.venue.splitlines()[-1]
+        return last_line if last_line.lower().startswith(("https://", "http://")) else None
+
+    @property
+    def venue_title(self) -> str:
+        if self.venue_name:
+            return self.venue_name
+        first_line = self.venue.splitlines()[0]
+        if not first_line.lower().startswith(("https://", "http://")):
+            return first_line
+        return "Название площадки не определено"
+
+    @property
+    def venue_display(self) -> str:
+        if self.venue_name and self.venue_url:
+            return f"{self.venue_name}\n{self.venue_url}"
+        return self.venue
 
     @property
     def available(self) -> int:
@@ -74,7 +95,7 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
         status = f"🟢 Свободных мест: {game.available}"
     return (
         f"🏓 Пиклбол: добор игроков\n\n"
-        f"📅 {start}\n📍 {game.venue}\n"
+        f"📅 {start}\n📍 {game.venue_display}\n"
         f"{courts}Уровень: {game.level}\n"
         f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}"
     )
