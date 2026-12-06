@@ -72,6 +72,16 @@ class Venue:
         return f"{self.name}\n{self.url}" if self.name else self.url
 
 
+@dataclass(frozen=True, slots=True)
+class FeedbackMessage:
+    id: int
+    user_id: int
+    user_name: str
+    text: str
+    created_at: int
+    attempts: int
+
+
 def starts_at_from_input(value: str, tz: ZoneInfo, now: int) -> int:
     value = datetime.strptime(value.strip(), "%d.%m.%Y %H:%M").replace(tzinfo=tz)
     timestamp = int(value.timestamp())
