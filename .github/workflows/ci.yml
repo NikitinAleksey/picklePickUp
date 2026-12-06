@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Checkout must initialize Git in the same object format as this repository.
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   tests:
     name: Unit tests
