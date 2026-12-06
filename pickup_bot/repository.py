@@ -2,7 +2,8 @@ import sqlite3
 from contextlib import contextmanager, closing
 from pathlib import Path
 
-from .domain import Delivery, Game
+from .domain import Delivery, Game, Venue
+from .venues import normalize_maps_url
 
 
 SCHEMA = """
@@ -21,6 +22,31 @@ CREATE TABLE IF NOT EXISTS games(
 );
 CREATE INDEX IF NOT EXISTS games_owner ON games(owner_id, created_at);
 CREATE INDEX IF NOT EXISTS games_start ON games(status, starts_at);
+CREATE TABLE IF NOT EXISTS game_schedule(
+    game_id TEXT PRIMARY KEY REFERENCES games(id),
+    courts INTEGER NOT NULL CHECK(courts > 0),
+    ends_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS venues(
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    name TEXT,
+    submitted_by INTEGER NOT NULL,
+    notice_message_id INTEGER,
+    next_notice INTEGER NOT NULL DEFAULT 0,
+    notice_attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS known_chats(
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    is_forum INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS venue_review_prompts(
+    reviewer_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    venue_id INTEGER NOT NULL REFERENCES venues(id),
+    PRIMARY KEY(reviewer_id, message_id)
+);
 CREATE TABLE IF NOT EXISTS joins(
     game_id TEXT NOT NULL REFERENCES games(id),
     user_id INTEGER NOT NULL,
@@ -47,8 +73,9 @@ CREATE TABLE IF NOT EXISTS deliveries(
 );
 """
 GAME_SELECT = """
-SELECT g.*, (SELECT COUNT(*) FROM joins j WHERE j.game_id=g.id) AS joined
-FROM games g
+SELECT g.*, s.courts, s.ends_at,
+       (SELECT COUNT(*) FROM joins j WHERE j.game_id=g.id) AS joined
+FROM games g LEFT JOIN game_schedule s ON s.game_id=g.id
 """
 
 
@@ -109,7 +136,15 @@ class SQLiteRepository:
                 "WHERE chat_id=? AND disabled=0", (chat_id,)
             )
 
-    def create(self, *, game_id, owner_id, assembled, capacity, level, venue, starts_at, now):
+    def create(self, *, game_id, owner_id, assembled, capacity, level, venue, starts_at, now,
+               courts: int | None = None, ends_at: int | None = None):
+        if not 1 <= assembled < capacity <= 24:
+            raise ValueError("Нужно свободное место; максимальный состав — от 2 до 24 человек.")
+        if courts is not None or ends_at is not None:
+            if courts is None or courts < 1 or ends_at is None:
+                raise ValueError("Укажи количество кортов и время окончания.")
+            if starts_at % 1800 or ends_at % 1800 or not starts_at < ends_at <= starts_at + 86400:
+                raise ValueError("Время выбирается с шагом 30 минут; длительность — не больше суток.")
         with self._write() as conn:
             if self._game(conn, game_id):
                 return "exists", 0
@@ -128,11 +163,102 @@ class SQLiteRepository:
                 "VALUES(?,?,?,?,?,?,?,?)",
                 (game_id, owner_id, assembled, capacity, level, venue, starts_at, now),
             )
+            if courts is not None:
+                conn.execute("INSERT INTO game_schedule VALUES (?,?,?)", (game_id, courts, ends_at))
             conn.executemany(
                 "INSERT INTO deliveries(game_id, chat_id, topic_id) VALUES(?,?,?)",
                 [(game_id, row["chat_id"], row["topic_id"]) for row in targets],
             )
             return "created", len(targets)
+
+    def upcoming(self, now: int, offset: int = 0, limit: int = 9) -> list[Game]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                GAME_SELECT + " WHERE g.status='active' AND g.starts_at>? "
+                "ORDER BY g.starts_at, g.id LIMIT ? OFFSET ?", (now, limit, offset),
+            )
+            return [Game(**{key: row[key] for key in Game.__dataclass_fields__}) for row in rows]
+
+    def remember_chat(self, chat_id: int, title: str, is_forum: bool) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO known_chats VALUES (?,?,?) ON CONFLICT(chat_id) "
+                "DO UPDATE SET title=excluded.title, is_forum=excluded.is_forum",
+                (chat_id, title[:255], is_forum),
+            )
+
+    def destinations(self) -> list[tuple[int, int, str]]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                "SELECT t.chat_id, t.topic_id, COALESCE(c.title, 'Группа') "
+                "FROM targets t LEFT JOIN known_chats c ON c.chat_id=t.chat_id "
+                "ORDER BY t.chat_id, t.topic_id"
+            )
+            return [tuple(row) for row in rows]
+
+    def submit_venue(self, url: str, user_id: int) -> Venue:
+        url = normalize_maps_url(url)
+        with self._write() as conn:
+            conn.execute("INSERT OR IGNORE INTO venues(url, submitted_by) VALUES (?,?)", (url, user_id))
+            row = conn.execute(
+                "SELECT id, url, name, submitted_by, notice_attempts FROM venues WHERE url=?", (url,),
+            ).fetchone()
+            return Venue(**dict(row))
+
+    def venue(self, venue_id: int) -> Venue | None:
+        with closing(self._open()) as conn:
+            row = conn.execute(
+                "SELECT id, url, name, submitted_by, notice_attempts FROM venues WHERE id=?", (venue_id,),
+            ).fetchone()
+            return Venue(**dict(row)) if row else None
+
+    def approved_venues(self, offset: int = 0, limit: int = 9) -> list[Venue]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                "SELECT id, url, name, submitted_by, notice_attempts FROM venues "
+                "WHERE name IS NOT NULL ORDER BY name, id LIMIT ? OFFSET ?", (limit, offset),
+            )
+            return [Venue(**dict(row)) for row in rows]
+
+    def approve_venue(self, venue_id: int, name: str) -> bool:
+        name = " ".join(name.split())
+        if not 1 <= len(name) <= 80:
+            raise ValueError("Название должно содержать от 1 до 80 символов.")
+        with self._write() as conn:
+            result = conn.execute("UPDATE venues SET name=? WHERE id=? AND name IS NULL", (name, venue_id))
+            return bool(result.rowcount)
+
+    def remember_venue_review(self, reviewer_id: int, message_id: int, venue_id: int) -> None:
+        with self._write() as conn:
+            conn.execute("INSERT INTO venue_review_prompts VALUES (?,?,?)", (reviewer_id, message_id, venue_id))
+
+    def venue_review(self, reviewer_id: int, message_id: int) -> int | None:
+        with closing(self._open()) as conn:
+            row = conn.execute(
+                "SELECT venue_id FROM venue_review_prompts WHERE reviewer_id=? AND message_id=?",
+                (reviewer_id, message_id),
+            ).fetchone()
+            return row[0] if row else None
+
+    def pending_venues(self, now: int) -> list[Venue]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                "SELECT id, url, name, submitted_by, notice_attempts FROM venues "
+                "WHERE name IS NULL AND notice_message_id IS NULL AND next_notice<=? ORDER BY id LIMIT 10",
+                (now,),
+            )
+            return [Venue(**dict(row)) for row in rows]
+
+    def venue_notified(self, venue_id: int, message_id: int) -> None:
+        with self._write() as conn:
+            conn.execute("UPDATE venues SET notice_message_id=? WHERE id=?", (message_id, venue_id))
+
+    def retry_venue_notice(self, venue_id: int, next_try: int) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE venues SET next_notice=?, notice_attempts=notice_attempts+1 WHERE id=?",
+                (next_try, venue_id),
+            )
 
     def membership(self, game_id, user_id, name, joining, now):
         with self._write() as conn:

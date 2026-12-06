@@ -15,6 +15,8 @@ class Game:
     status: str
     revision: int
     joined: int
+    courts: int | None = None
+    ends_at: int | None = None
 
     @property
     def available(self) -> int:
@@ -34,6 +36,19 @@ class Delivery:
     attempts: int
 
 
+@dataclass(frozen=True, slots=True)
+class Venue:
+    id: int
+    url: str
+    name: str | None
+    submitted_by: int
+    notice_attempts: int
+
+    @property
+    def display(self) -> str:
+        return f"{self.name}\n{self.url}" if self.name else self.url
+
+
 def starts_at_from_input(value: str, tz: ZoneInfo, now: int) -> int:
     value = datetime.strptime(value.strip(), "%d.%m.%Y %H:%M").replace(tzinfo=tz)
     timestamp = int(value.timestamp())
@@ -44,6 +59,11 @@ def starts_at_from_input(value: str, tz: ZoneInfo, now: int) -> int:
 
 def announcement(game: Game, tz: ZoneInfo) -> str:
     start = datetime.fromtimestamp(game.starts_at, tz).strftime("%d.%m.%Y в %H:%M")
+    if game.ends_at is not None:
+        end = datetime.fromtimestamp(game.ends_at, tz)
+        same_day = end.date() == datetime.fromtimestamp(game.starts_at, tz).date()
+        start += "–" + end.strftime("%H:%M" if same_day else "%d.%m в %H:%M")
+    courts = f"Кортов: {game.courts}\n" if game.courts is not None else ""
     if game.status == "cancelled":
         status = "❌ Игра отменена"
     elif game.status == "expired":
@@ -54,8 +74,7 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
         status = f"🟢 Свободных мест: {game.available}"
     return (
         f"🏓 Пиклбол: добор игроков\n\n"
-        f"📅 {start} ({tz.key})\n📍 {game.venue}\n"
-        f"Уровень: {game.level}\n"
+        f"📅 {start}\n📍 {game.venue}\n"
+        f"{courts}Уровень: {game.level}\n"
         f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}"
     )
-

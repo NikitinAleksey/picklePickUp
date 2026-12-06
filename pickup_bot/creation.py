@@ -1,0 +1,391 @@
+import asyncio
+import secrets
+import time
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from aiogram import F, Router
+from aiogram.filters import StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
+from aiogram_calendar import SimpleCalendarCallback
+from aiogram_calendar.schemas import SimpleCalAct
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from .domain import Game, announcement
+from .keyboards import ABORT, HOME, kb
+from .repository import SQLiteRepository
+from .scheduling import CANCEL, GameCalendar, end_times, start_times, time_keyboard
+
+LEVELS = ("2.0–2.2", "2.3–2.6", "2.6–3.0", "3.0–3.5", "3.5–4.0", "4.0+")
+PAGE_SIZE = 8
+
+
+class GameDraft(BaseModel):
+    game_id: str = Field(pattern=r"^[a-f0-9]{16}$", description="Случайный идентификатор текущего черновика игры.")
+    courts: int = Field(ge=1, le=2**63 - 1, description="Количество кортов, указанное организатором; не определяет состав.")
+    capacity: int = Field(ge=2, le=24, description="Максимальный состав игры, включая играющих и отдыхающих, в людях.")
+    assembled: int = Field(ge=1, description="Число уже зарегистрированных вне бота участников, включая организатора.")
+    level: str = Field(min_length=1, max_length=80, description="Выбранный диапазон уровня или собственный текст организатора.")
+    venue: str = Field(min_length=1, max_length=2200, description="Проверенная ссылка Google Maps и название, если площадка одобрена.")
+    starts_at: int = Field(description="Начало игры, Unix-время в секундах, выбранное по местному времени Нячанга.")
+    ends_at: int = Field(description="Окончание игры, Unix-время в секундах; может приходиться на следующий день.")
+
+    @model_validator(mode="after")
+    def check_game(self):
+        if self.assembled >= self.capacity:
+            raise ValueError("Для добора должно остаться хотя бы одно свободное место.")
+        if self.starts_at % 1800 or self.ends_at % 1800:
+            raise ValueError("Шаг времени — 30 минут.")
+        if not self.starts_at < self.ends_at <= self.starts_at + 86400:
+            raise ValueError("Окончание должно быть позже начала, не больше чем на сутки.")
+        return self
+
+    def preview(self, owner_id: int) -> Game:
+        return Game(id=self.game_id, owner_id=owner_id, status="active", revision=1, joined=0,
+                    **self.model_dump(exclude={"game_id"}))
+
+
+class Draft(StatesGroup):
+    courts = State()
+    custom_courts = State()
+    capacity = State()
+    assembled = State()
+    level = State()
+    custom_level = State()
+    venue = State()
+    venue_url = State()
+    day = State()
+    start_time = State()
+    end_time = State()
+    confirm = State()
+
+
+def number_keyboard(prefix: str, first: int, last: int) -> InlineKeyboardMarkup:
+    buttons = [(str(value), f"{prefix}:{value}") for value in range(first, last + 1)]
+    rows = [tuple(buttons[index:index + 6]) for index in range(0, len(buttons), 6)]
+    rows.append((("Отменить черновик", "abort"),))
+    return kb(*rows)
+
+
+async def consume_button(query: CallbackQuery) -> None:
+    await query.answer()
+    await query.message.edit_reply_markup(reply_markup=None)
+
+
+async def close_draft(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("Черновик закрыт.", reply_markup=ReplyKeyboardRemove())
+    await message.answer("Меню", reply_markup=HOME)
+
+
+async def ask_venue(message: Message, state: FSMContext, repo: SQLiteRepository, offset: int = 0) -> None:
+    await state.set_state(Draft.venue)
+    venues = await asyncio.to_thread(repo.approved_venues, offset)
+    rows = [((venue.name, f"venue:{venue.id}"),) for venue in venues[:PAGE_SIZE]]
+    navigation = []
+    if offset:
+        navigation.append(("← Назад", f"venues:{max(0, offset - PAGE_SIZE)}"))
+    if len(venues) > PAGE_SIZE:
+        navigation.append(("Далее →", f"venues:{offset + PAGE_SIZE}"))
+    if navigation:
+        rows.append(tuple(navigation))
+    rows.extend([(("Новая площадка — ссылка Google Maps", "venue:new"),),
+                 (("Отменить черновик", "abort"),)])
+    await message.answer("Где играем? Выбери площадку или добавь ссылку Google Maps.", reply_markup=kb(*rows))
+
+
+async def ask_day(message: Message, state: FSMContext, timezone: ZoneInfo) -> None:
+    await state.set_state(Draft.day)
+    await state.update_data(starts_at=None, ends_at=None)
+    today = datetime.now(timezone).date()
+    await message.answer("Выбери дату игры.", reply_markup=ReplyKeyboardRemove())
+    sent = await message.answer("Календарь", reply_markup=await GameCalendar(today).start_calendar())
+    await state.update_data(calendar_message_id=sent.message_id)
+
+
+def make_creation_router() -> Router:
+    router = Router()
+
+    async def is_venue_name(m: Message, repo: SQLiteRepository, admin_id: int) -> bool | dict[str, int]:
+        if not m.from_user or m.from_user.id != admin_id or not m.reply_to_message:
+            return False
+        venue_id = await asyncio.to_thread(repo.venue_review, admin_id, m.reply_to_message.message_id)
+        return {"review_venue_id": venue_id} if venue_id is not None else False
+
+    @router.message(is_venue_name)
+    async def save_venue_name(m: Message, repo: SQLiteRepository, review_venue_id: int):
+        name = " ".join((m.text or "").split())
+        if not 1 <= len(name) <= 80:
+            await m.answer("Ответь на сообщение с площадкой названием от 1 до 80 символов.")
+            return
+        changed = await asyncio.to_thread(repo.approve_venue, review_venue_id, name)
+        await m.answer("Площадка добавлена в быстрый выбор." if changed else "Площадка уже обработана.")
+
+    @router.callback_query(F.data == "new")
+    async def new(q: CallbackQuery, state: FSMContext):
+        await state.clear()
+        await state.set_state(Draft.courts)
+        await q.answer()
+        await q.message.answer("Создаём игру.", reply_markup=ReplyKeyboardRemove())
+        keyboard = number_keyboard("courts", 1, 6)
+        keyboard.inline_keyboard.insert(-1, kb((("Другое количество", "courts:custom"),)).inline_keyboard[0])
+        await q.message.answer("Выбери количество кортов.", reply_markup=keyboard)
+
+    async def ask_capacity(message: Message, state: FSMContext, courts: int):
+        await state.update_data(courts=courts)
+        await state.set_state(Draft.capacity)
+        await message.answer("Выбери максимальное количество участников, включая отдыхающих.",
+                             reply_markup=number_keyboard("capacity", 2, 24))
+
+    @router.callback_query(Draft.courts, F.data == "courts:custom")
+    async def custom_courts(q: CallbackQuery, state: FSMContext):
+        await consume_button(q)
+        await state.set_state(Draft.custom_courts)
+        await q.message.answer("Введи количество кортов целым положительным числом.", reply_markup=ABORT)
+
+    @router.message(Draft.custom_courts, F.text)
+    async def courts_text(m: Message, state: FSMContext):
+        text = m.text.strip()
+        if not text.isascii() or not text.isdigit() or len(text) > 19:
+            await m.answer("Нужно целое положительное количество кортов.", reply_markup=ABORT)
+            return
+        courts = int(text)
+        if not 1 <= courts <= 2**63 - 1:
+            await m.answer("Нужно целое положительное количество кортов.", reply_markup=ABORT)
+            return
+        await ask_capacity(m, state, courts)
+
+    @router.callback_query(Draft.courts, F.data.regexp(r"^courts:[1-6]$"))
+    async def courts_choice(q: CallbackQuery, state: FSMContext):
+        await consume_button(q)
+        await ask_capacity(q.message, state, int(q.data.split(":")[1]))
+
+    @router.callback_query(Draft.capacity, F.data.regexp(r"^capacity:\d{1,2}$"))
+    async def capacity_choice(q: CallbackQuery, state: FSMContext):
+        capacity = int(q.data.split(":")[1])
+        if not 2 <= capacity <= 24:
+            await q.answer("Выбери состав от 2 до 24 человек.", show_alert=True)
+            return
+        await consume_button(q)
+        await state.update_data(capacity=capacity)
+        await state.set_state(Draft.assembled)
+        await q.message.answer("Сколько участников уже зарегистрировано, включая тебя?",
+                               reply_markup=number_keyboard("assembled", 1, capacity - 1))
+
+    @router.callback_query(Draft.assembled, F.data.regexp(r"^assembled:\d{1,2}$"))
+    async def assembled_choice(q: CallbackQuery, state: FSMContext):
+        assembled = int(q.data.split(":")[1])
+        data = await state.get_data()
+        if not 1 <= assembled < data["capacity"]:
+            await q.answer("Для добора должно остаться свободное место.", show_alert=True)
+            return
+        await consume_button(q)
+        await state.update_data(assembled=assembled)
+        await state.set_state(Draft.level)
+        choices = [(label, f"level:{index}") for index, label in enumerate(LEVELS)]
+        rows = [tuple(choices[index:index + 2]) for index in range(0, len(choices), 2)]
+        rows.extend([(("Свой вариант", "level:custom"),), (("Отменить черновик", "abort"),)])
+        await q.message.answer("Какой уровень ищем?", reply_markup=kb(*rows))
+
+    @router.callback_query(Draft.level, F.data == "level:custom")
+    async def custom_level(q: CallbackQuery, state: FSMContext):
+        await consume_button(q)
+        await state.set_state(Draft.custom_level)
+        await q.message.answer("Напиши свой вариант уровня или условия для участников (до 80 символов).",
+                               reply_markup=ABORT)
+
+    @router.callback_query(Draft.level, F.data.regexp(r"^level:[0-5]$"))
+    async def level_choice(q: CallbackQuery, state: FSMContext, repo: SQLiteRepository):
+        await consume_button(q)
+        await state.update_data(level=LEVELS[int(q.data.split(":")[1])])
+        await ask_venue(q.message, state, repo)
+
+    @router.message(Draft.custom_level, F.text)
+    async def level_text(m: Message, state: FSMContext, repo: SQLiteRepository):
+        value = " ".join(m.text.split())
+        if not 1 <= len(value) <= 80:
+            await m.answer("Нужен текст длиной от 1 до 80 символов.", reply_markup=ABORT)
+            return
+        await state.update_data(level=value)
+        await ask_venue(m, state, repo)
+
+    @router.callback_query(Draft.venue, F.data.regexp(r"^venues:\d{1,6}$"))
+    async def venue_page(q: CallbackQuery, state: FSMContext, repo: SQLiteRepository):
+        await consume_button(q)
+        await ask_venue(q.message, state, repo, int(q.data.split(":")[1]))
+
+    @router.callback_query(Draft.venue, F.data == "venue:new")
+    async def new_venue(q: CallbackQuery, state: FSMContext):
+        await consume_button(q)
+        await state.set_state(Draft.venue_url)
+        await q.message.answer("Пришли ссылку на площадку в Google Maps.", reply_markup=ABORT)
+
+    @router.callback_query(Draft.venue, F.data.regexp(r"^venue:\d{1,18}$"))
+    async def venue_choice(q: CallbackQuery, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo):
+        venue = await asyncio.to_thread(repo.venue, int(q.data.split(":")[1]))
+        if venue is None or venue.name is None:
+            await q.answer("Этой площадки нет в быстром выборе.", show_alert=True)
+            return
+        await consume_button(q)
+        await state.update_data(venue=venue.display)
+        await ask_day(q.message, state, timezone)
+
+    @router.message(Draft.venue_url, F.text)
+    async def venue_link(m: Message, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo):
+        try:
+            venue = await asyncio.to_thread(repo.submit_venue, m.text, m.from_user.id)
+        except ValueError as exc:
+            await m.answer(str(exc), reply_markup=ABORT)
+            return
+        await state.update_data(venue=venue.display)
+        await ask_day(m, state, timezone)
+
+    @router.callback_query(Draft.day, SimpleCalendarCallback.filter())
+    async def calendar_choice(q: CallbackQuery, callback_data: SimpleCalendarCallback,
+                              state: FSMContext, timezone: ZoneInfo):
+        data = await state.get_data()
+        if q.message.message_id != data.get("calendar_message_id"):
+            await q.answer("Используй календарь текущего черновика.", show_alert=True)
+            return
+        now = int(time.time())
+        today = datetime.fromtimestamp(now, timezone).date()
+        calendar = GameCalendar(today)
+        action = callback_data.act
+        if action == SimpleCalAct.cancel:
+            await consume_button(q)
+            await close_draft(q.message, state)
+            return
+        if action == SimpleCalAct.ignore:
+            await q.answer()
+            return
+        try:
+            selected = date(callback_data.year, callback_data.month, callback_data.day)
+        except (TypeError, ValueError, OverflowError):
+            await q.answer("Некорректная дата.", show_alert=True)
+            return
+        if action == SimpleCalAct.day:
+            choices = start_times(selected, timezone, now)
+            if not choices:
+                await q.answer("Выбери будущую дату не дальше года.", show_alert=True)
+                return
+            await calendar.process_selection(q, callback_data)
+            await q.answer()
+            await state.update_data(selected_day=selected.isoformat())
+            await state.set_state(Draft.start_time)
+            await q.message.answer(f"Дата: {selected:%d.%m.%Y}. Во сколько начинаем?",
+                                   reply_markup=time_keyboard(choices))
+            return
+        if action == SimpleCalAct.today:
+            await q.answer()
+            if (selected.year, selected.month) != (today.year, today.month):
+                await q.message.edit_reply_markup(reply_markup=await calendar.start_calendar())
+            return
+        year, month = selected.year, selected.month
+        if action == SimpleCalAct.prev_y:
+            year -= 1
+        elif action == SimpleCalAct.next_y:
+            year += 1
+        elif action == SimpleCalAct.prev_m:
+            year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+        elif action == SimpleCalAct.next_m:
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+        last = today + timedelta(days=366)
+        if not (today.year, today.month) <= (year, month) <= (last.year, last.month):
+            await q.answer("Можно выбрать дату не дальше года.", show_alert=True)
+            return
+        await calendar.process_selection(q, callback_data)
+        await q.answer()
+
+    @router.message(StateFilter(Draft), F.text == CANCEL)
+    async def cancel_reply(m: Message, state: FSMContext):
+        await close_draft(m, state)
+
+    @router.message(Draft.start_time, F.text)
+    async def start_time_choice(m: Message, state: FSMContext, timezone: ZoneInfo):
+        data = await state.get_data()
+        choices = start_times(date.fromisoformat(data["selected_day"]), timezone, int(time.time()))
+        if not choices:
+            await ask_day(m, state, timezone)
+            return
+        if m.text not in choices:
+            await m.answer("Выбери доступное время начала с шагом 30 минут.", reply_markup=time_keyboard(choices))
+            return
+        starts_at = choices[m.text]
+        await state.update_data(starts_at=starts_at)
+        await state.set_state(Draft.end_time)
+        await m.answer("Во сколько заканчиваем? Время следующего дня отмечено отдельно.",
+                       reply_markup=time_keyboard(end_times(starts_at, timezone)))
+
+    @router.message(Draft.end_time, F.text)
+    async def end_time_choice(m: Message, state: FSMContext, timezone: ZoneInfo):
+        data = await state.get_data()
+        if data["starts_at"] <= time.time():
+            await m.answer("Начало игры уже прошло. Выбери дату заново.")
+            await ask_day(m, state, timezone)
+            return
+        choices = end_times(data["starts_at"], timezone)
+        if m.text not in choices:
+            await m.answer("Выбери время окончания кнопкой, позже начала игры.", reply_markup=time_keyboard(choices))
+            return
+        data = await state.update_data(ends_at=choices[m.text], game_id=secrets.token_hex(8))
+        draft = GameDraft.model_validate(data)
+        await state.set_state(Draft.confirm)
+        await m.answer("Проверь заявку перед публикацией.", reply_markup=ReplyKeyboardRemove())
+        await m.answer(announcement(draft.preview(m.from_user.id), timezone), reply_markup=kb(
+            (("Опубликовать", f"pub:{draft.game_id}"),), (("Отменить черновик", "abort"),),
+        ))
+
+    @router.callback_query(Draft.confirm, F.data.startswith("pub:"))
+    async def publish(q: CallbackQuery, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo):
+        data = await state.get_data()
+        if q.data != f"pub:{data.get('game_id')}":
+            await q.answer("Это не текущий черновик.", show_alert=True)
+            return
+        try:
+            draft = GameDraft.model_validate(data)
+        except ValidationError:
+            await q.answer("Черновик неполный. Создай игру заново.", show_alert=True)
+            return
+        result, count = await asyncio.to_thread(
+            repo.create, **draft.model_dump(), owner_id=q.from_user.id, now=int(time.time()),
+        )
+        await q.answer()
+        if result == "created":
+            await state.clear()
+            await q.message.edit_reply_markup(reply_markup=None)
+            await q.message.answer(f"Заявка принята. Публикация поставлена в очередь: {count} мест рассылки.",
+                                   reply_markup=HOME)
+        elif result == "no_targets":
+            await q.message.answer("Пока нет подключённых групп. Подключи группу или тему и повтори публикацию.",
+                                   reply_markup=kb((("Подключить группу / тему", "connect"),)))
+        elif result == "cooldown":
+            await q.message.answer("Между публикациями нужна минута. Попробуй чуть позже.")
+        elif result == "expired":
+            await q.message.answer("Начало игры уже прошло. Выбери новую дату.")
+            await ask_day(q.message, state, timezone)
+        else:
+            await state.clear()
+            await q.message.answer("Эта заявка уже создана.", reply_markup=HOME)
+
+    @router.callback_query(F.data.regexp(r"^venueadd:\d{1,18}$"))
+    async def request_venue_name(q: CallbackQuery, repo: SQLiteRepository, admin_id: int):
+        if q.from_user.id != admin_id:
+            await q.answer("Добавлять площадки в быстрый выбор может только разработчик.", show_alert=True)
+            return
+        venue = await asyncio.to_thread(repo.venue, int(q.data.split(":")[1]))
+        if venue is None or venue.name is not None:
+            await q.answer("Площадка уже добавлена или не найдена.", show_alert=True)
+            return
+        await q.answer()
+        sent = await q.message.answer(f"Как назвать площадку в быстром выборе?\n{venue.url}\n"
+                                      "Ответь на это сообщение названием (до 80 символов).",
+                                      reply_markup=ForceReply(selective=True))
+        await asyncio.to_thread(repo.remember_venue_review, admin_id, sent.message_id, venue.id)
+
+    @router.message(StateFilter(Draft))
+    async def fallback(m: Message):
+        await m.answer("Используй кнопки текущего шага. Для выхода — /cancel.")
+
+    return router
