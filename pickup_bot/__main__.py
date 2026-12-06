@@ -17,13 +17,13 @@ from .repository import SQLiteRepository
 from .ui import make_router
 
 
-def make_dispatcher(repo, timezone):
-    dp = Dispatcher(events_isolation=SimpleEventIsolation(), repo=repo, timezone=timezone)
+def make_dispatcher(repo, timezone, admin_id: int = 7225387624):
+    dp = Dispatcher(events_isolation=SimpleEventIsolation(), repo=repo, timezone=timezone, admin_id=admin_id)
     dp.include_router(make_router())
     return dp
 
 
-async def run(token, repo, timezone):
+async def run(token, repo, timezone, admin_id):
     async with Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True)) as bot:
         profile = await bot.me()
         if (await bot.get_webhook_info()).url:
@@ -39,8 +39,8 @@ async def run(token, repo, timezone):
              BotCommand(command="pickup_off", description="Выключить новые заявки здесь")],
             scope=BotCommandScopeAllGroupChats(),
         )
-        dp = make_dispatcher(repo, timezone)
-        worker = asyncio.create_task(TelegramDelivery(bot, repo, profile.username, timezone).run())
+        dp = make_dispatcher(repo, timezone, admin_id)
+        worker = asyncio.create_task(TelegramDelivery(bot, repo, profile.username, timezone, admin_id).run())
         try:
             await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
         finally:
@@ -57,6 +57,12 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     timezone = ZoneInfo(os.getenv("PICKUP_TIMEZONE", "Asia/Ho_Chi_Minh"))
     repo = SQLiteRepository(Path(os.getenv("PICKUP_DB", "data/pickup.sqlite3")))
+    try:
+        admin_id = int(os.getenv("PICKUP_ADMIN_ID", "7225387624"))
+        if admin_id <= 0:
+            raise ValueError
+    except ValueError:
+        parser.error("PICKUP_ADMIN_ID должен содержать положительный Telegram ID разработчика.")
     if args.check:
         repo.initialize()
         assert set(make_dispatcher(repo, timezone).resolve_used_update_types()) == {
@@ -68,7 +74,7 @@ def main():
     if not token:
         parser.error("Задай BOT_TOKEN в .env (токен нового бота от @BotFather).")
     repo.initialize()
-    asyncio.run(run(token, repo, timezone))
+    asyncio.run(run(token, repo, timezone, admin_id))
 
 
 if __name__ == "__main__":

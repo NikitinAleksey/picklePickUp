@@ -1,0 +1,18 @@
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+def kb(*rows: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+        for row in rows
+    ])
+
+
+HOME = kb(
+    (("➕ Создать игру", "new"),),
+    (("📅 Актуальные игры", "events:0"),),
+    (("Мои игры", "mine"),),
+    (("Подключить группу / тему", "connect"),),
+)
+BACK = (("В меню", "home"),)
+ABORT = kb((("Отменить черновик", "abort"),))

@@ -5,6 +5,7 @@ description = "Telegram bot for filling open spots in pickleball games"
 requires-python = ">=3.11"
 dependencies = [
     "aiogram==3.34.0",
+    "aiogram-calendar==0.6.0",
     "python-dotenv==1.2.4",
     "tzdata>=2025.1",
 ]
