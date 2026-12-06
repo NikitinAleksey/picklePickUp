@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, ReplyKey
 from .connections import make_connections_router
 from .creation import close_draft, make_creation_router
 from .domain import announcement
+from .feedback import FeedbackForm, cancel_feedback, make_feedback_router
 from .keyboards import BACK, HOME, kb
 from .organizers import enrich_organizer
 from .repository import SQLiteRepository
@@ -87,10 +88,17 @@ def make_router():
 
     @private.message(Command("cancel"))
     async def cancel_draft_message(m: Message, state: FSMContext):
+        if await state.get_state() == FeedbackForm.text.state:
+            await cancel_feedback(m, state)
+            return
         await close_draft(m, state)
 
     @private.callback_query(F.data == "home")
     async def home(q: CallbackQuery, state: FSMContext):
+        if await state.get_state() == FeedbackForm.text.state:
+            await q.answer()
+            await cancel_feedback(q.message, state)
+            return
         await state.clear()
         await q.answer()
         await q.message.answer("Черновик закрыт.", reply_markup=ReplyKeyboardRemove())
@@ -190,6 +198,7 @@ def make_router():
         await card(q.message, game_id, user.id, repo, timezone, venue_resolver)
 
     private.include_router(make_creation_router())
+    private.include_router(make_feedback_router())
     fallback = Router()
 
     @fallback.callback_query()

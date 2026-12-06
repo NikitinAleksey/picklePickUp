@@ -1,6 +1,8 @@
 import asyncio
+import html
 import logging
 import time
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
@@ -47,6 +49,9 @@ class TelegramDelivery:
         if now < self.pause_until:
             return
         await self.notify_venues(now)
+        if now < self.pause_until:
+            return
+        await self.notify_feedback(now)
         if now < self.pause_until:
             return
         for delivery in await asyncio.to_thread(self.repository.pending, now):
@@ -125,6 +130,27 @@ class TelegramDelivery:
         await asyncio.to_thread(
             self.repository.retry, delivery, int(time.time()) + delay, reason, permanent
         )
+
+    async def notify_feedback(self, now: int) -> None:
+        if self.admin_id is None:
+            return
+        for feedback in await asyncio.to_thread(self.repository.pending_feedback, now):
+            received = datetime.fromtimestamp(feedback.created_at, self.timezone).strftime("%d.%m.%Y %H:%M")
+            body = ("💬 Обратная связь\n"
+                    f'От: <a href="tg://user?id={feedback.user_id}">{html.escape(feedback.user_name)}</a>\n'
+                    f"Получено ботом: {received}\n\n{html.escape(feedback.text)}")
+            try:
+                message = await self.bot.send_message(chat_id=self.admin_id, text=body, parse_mode="HTML")
+            except TelegramRetryAfter as exc:
+                self.pause_until = int(time.time()) + int(exc.retry_after) + 1
+                await asyncio.to_thread(self.repository.retry_feedback, feedback.id, self.pause_until)
+                return
+            except TelegramAPIError as exc:
+                log.warning("Feedback notification failed: %s", type(exc).__name__)
+                delay = min(300, 2 ** min(feedback.attempts + 1, 9))
+                await asyncio.to_thread(self.repository.retry_feedback, feedback.id, int(time.time()) + delay)
+                continue
+            await asyncio.to_thread(self.repository.feedback_delivered, feedback.id, message.message_id)
 
     async def run(self):
         while True:
