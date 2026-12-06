@@ -66,7 +66,6 @@ def end_times(starts_at: int, timezone: ZoneInfo) -> dict[str, int]:
 
 
 def time_keyboard(choices: dict[str, int]) -> ReplyKeyboardMarkup:
-    buttons = [KeyboardButton(text=label) for label in choices]
-    rows = [buttons[index:index + 4] for index in range(0, len(buttons), 4)]
+    rows = [[KeyboardButton(text=label)] for label in choices]
     rows.append([KeyboardButton(text=CANCEL)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, one_time_keyboard=True)

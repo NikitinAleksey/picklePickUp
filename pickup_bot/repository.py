@@ -3,7 +3,7 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 from typing import Literal
 
-from .domain import Delivery, Game, Venue
+from .domain import Delivery, FeedbackMessage, Game, Venue
 from .venues import normalize_maps_url, normalize_venue_name
 
 GameRole = Literal["organizer", "participant"]
@@ -50,6 +50,18 @@ CREATE TABLE IF NOT EXISTS organizers(
 CREATE TABLE IF NOT EXISTS game_prices(
     game_id TEXT PRIMARY KEY REFERENCES games(id),
     price TEXT NOT NULL CHECK(length(price) BETWEEN 1 AND 120)
+);
+CREATE TABLE IF NOT EXISTS feedback(
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    user_name TEXT NOT NULL CHECK(length(user_name) BETWEEN 1 AND 120),
+    text TEXT NOT NULL CHECK(length(text) BETWEEN 1 AND 3000),
+    created_at INTEGER NOT NULL,
+    sent_message_id INTEGER,
+    next_try INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(user_id, message_id)
 );
 CREATE TABLE IF NOT EXISTS known_chats(
     chat_id INTEGER PRIMARY KEY,
@@ -318,6 +330,31 @@ class SQLiteRepository:
                 "UPDATE venues SET next_notice=?, notice_attempts=notice_attempts+1 WHERE id=?",
                 (next_try, venue_id),
             )
+
+    def create_feedback(self, user_id: int, message_id: int, user_name: str, text: str, now: int) -> int:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO feedback(user_id, message_id, user_name, text, created_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(user_id, message_id) DO NOTHING", (user_id, message_id, user_name, text, now),
+            )
+            return conn.execute("SELECT id FROM feedback WHERE user_id=? AND message_id=?",
+                                (user_id, message_id)).fetchone()[0]
+
+    def pending_feedback(self, now: int) -> list[FeedbackMessage]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                "SELECT id, user_id, user_name, text, created_at, attempts FROM feedback "
+                "WHERE sent_message_id IS NULL AND next_try<=? ORDER BY id LIMIT 10", (now,),
+            )
+            return [FeedbackMessage(**dict(row)) for row in rows]
+
+    def feedback_delivered(self, feedback_id: int, message_id: int) -> None:
+        with self._write() as conn:
+            conn.execute("UPDATE feedback SET sent_message_id=? WHERE id=?", (message_id, feedback_id))
+
+    def retry_feedback(self, feedback_id: int, next_try: int) -> None:
+        with self._write() as conn:
+            conn.execute("UPDATE feedback SET next_try=?, attempts=attempts+1 WHERE id=?", (next_try, feedback_id))
 
     def membership(self, game_id, user_id, name, joining, now):
         with self._write() as conn:

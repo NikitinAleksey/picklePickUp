@@ -39,7 +39,7 @@ async def run(token: str, repo: SQLiteRepository, timezone: ZoneInfo, admin_id: 
                              "или сначала отключи webhook у нужного бота.")
         await bot.set_my_commands(
             [BotCommand(command="start", description="Меню"),
-             BotCommand(command="cancel", description="Закрыть черновик")],
+             BotCommand(command="cancel", description="Отменить текущее действие")],
             scope=BotCommandScopeAllPrivateChats(),
         )
         await bot.set_my_commands(
