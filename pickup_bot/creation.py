@@ -13,7 +13,7 @@ from aiogram_calendar import SimpleCalendarCallback
 from aiogram_calendar.schemas import SimpleCalAct
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from .domain import Game, announcement
+from .domain import DEFAULT_GAME_TITLE, Game, announcement, normalize_game_comment, normalize_game_title
 from .keyboards import ABORT, HOME, kb
 from .repository import SQLiteRepository
 from .scheduling import CANCEL, GameCalendar, end_times, start_times, time_keyboard
@@ -39,6 +39,10 @@ class GameDraft(BaseModel):
         default=None, min_length=1, max_length=120,
         description="Текст организатора о примерной цене за одного человека: сумма или диапазон, валюта и период; None у старой игры.",
     )
+    title: str = Field(default=DEFAULT_GAME_TITLE, min_length=1, max_length=80,
+                       description="Название игры от организатора; по умолчанию «Добор игроков».")
+    comment: str | None = Field(default=None, min_length=1, max_length=500,
+                               description="Необязательные условия или пояснения организатора к игре; None означает отсутствие комментария.")
 
     @model_validator(mode="after")
     def check_game(self):
@@ -69,6 +73,8 @@ class Draft(StatesGroup):
     start_time = State()
     end_time = State()
     price = State()
+    title = State()
+    comment = State()
     confirm = State()
 
 
@@ -113,6 +119,23 @@ async def ask_day(message: Message, state: FSMContext, timezone: ZoneInfo) -> No
     await message.answer("Выбери дату игры.", reply_markup=ReplyKeyboardRemove())
     sent = await message.answer("Календарь", reply_markup=await GameCalendar(today).start_calendar())
     await state.update_data(calendar_message_id=sent.message_id)
+
+
+async def show_draft_preview(message: Message, state: FSMContext, timezone: ZoneInfo, owner_id: int) -> None:
+    data = await state.update_data(game_id=secrets.token_hex(8))
+    if data["starts_at"] <= time.time():
+        await message.answer("Начало игры уже прошло. Выбери новую дату.")
+        await ask_day(message, state, timezone)
+        return
+    draft = GameDraft.model_validate(data)
+    await state.set_state(Draft.confirm)
+    comment_label = "💬 Изменить комментарий" if draft.comment else "💬 Добавить комментарий"
+    await message.answer(announcement(draft.preview(owner_id), timezone), reply_markup=kb(
+        (("Опубликовать", f"pub:{draft.game_id}"),),
+        (("✏️ Изменить название", "draft:title"),),
+        ((comment_label, "draft:comment"),),
+        (("Отменить черновик", "abort"),),
+    ))
 
 
 def make_creation_router() -> Router:
@@ -373,17 +396,62 @@ def make_creation_router() -> Router:
             await m.answer("Укажи примерную цену текстом от 1 до 120 символов.", reply_markup=ABORT)
             return
         owner_name = " ".join(m.from_user.full_name.split())[:120] or None
-        data = await state.update_data(estimated_price=value, game_id=secrets.token_hex(8), owner_name=owner_name)
-        if data["starts_at"] <= time.time():
-            await m.answer("Начало игры уже прошло. Выбери новую дату.")
-            await ask_day(m, state, timezone)
-            return
-        draft = GameDraft.model_validate(data)
-        await state.set_state(Draft.confirm)
+        await state.update_data(estimated_price=value, owner_name=owner_name)
         await m.answer("Проверь заявку перед публикацией.", reply_markup=ReplyKeyboardRemove())
-        await m.answer(announcement(draft.preview(m.from_user.id), timezone), reply_markup=kb(
-            (("Опубликовать", f"pub:{draft.game_id}"),), (("Отменить черновик", "abort"),),
-        ))
+        await show_draft_preview(m, state, timezone, m.from_user.id)
+
+    @router.callback_query(Draft.confirm, F.data == "draft:title")
+    async def edit_draft_title(q: CallbackQuery, state: FSMContext):
+        await consume_button(q)
+        await state.set_state(Draft.title)
+        await q.message.answer("Напиши название игры (до 80 символов) или оставь вариант по умолчанию.",
+                               reply_markup=kb(((DEFAULT_GAME_TITLE, "draft:title:default"),),
+                                               (("Вернуться к предпросмотру", "draft:back"),)))
+
+    @router.callback_query(Draft.title, F.data == "draft:title:default")
+    async def default_draft_title(q: CallbackQuery, state: FSMContext, timezone: ZoneInfo):
+        await consume_button(q)
+        await state.update_data(title=DEFAULT_GAME_TITLE)
+        await show_draft_preview(q.message, state, timezone, q.from_user.id)
+
+    @router.message(Draft.title, F.text)
+    async def draft_title_text(m: Message, state: FSMContext, timezone: ZoneInfo):
+        try:
+            title = normalize_game_title(m.text)
+        except ValueError as exc:
+            await m.answer(str(exc))
+            return
+        await state.update_data(title=title)
+        await show_draft_preview(m, state, timezone, m.from_user.id)
+
+    @router.callback_query(Draft.confirm, F.data == "draft:comment")
+    async def edit_draft_comment(q: CallbackQuery, state: FSMContext):
+        await consume_button(q)
+        await state.set_state(Draft.comment)
+        await q.message.answer("Добавь условия или пояснения к игре (до 500 символов). Комментарий необязательный.",
+                               reply_markup=kb((("Без комментария", "draft:comment:clear"),),
+                                               (("Вернуться к предпросмотру", "draft:back"),)))
+
+    @router.callback_query(Draft.comment, F.data == "draft:comment:clear")
+    async def clear_draft_comment(q: CallbackQuery, state: FSMContext, timezone: ZoneInfo):
+        await consume_button(q)
+        await state.update_data(comment=None)
+        await show_draft_preview(q.message, state, timezone, q.from_user.id)
+
+    @router.message(Draft.comment, F.text)
+    async def draft_comment_text(m: Message, state: FSMContext, timezone: ZoneInfo):
+        try:
+            comment = normalize_game_comment(m.text)
+        except ValueError as exc:
+            await m.answer(str(exc))
+            return
+        await state.update_data(comment=comment)
+        await show_draft_preview(m, state, timezone, m.from_user.id)
+
+    @router.callback_query(StateFilter(Draft.title, Draft.comment), F.data == "draft:back")
+    async def back_to_preview(q: CallbackQuery, state: FSMContext, timezone: ZoneInfo):
+        await consume_button(q)
+        await show_draft_preview(q.message, state, timezone, q.from_user.id)
 
     @router.callback_query(Draft.confirm, F.data.startswith("pub:"))
     async def publish(q: CallbackQuery, state: FSMContext, repo: SQLiteRepository, timezone: ZoneInfo):

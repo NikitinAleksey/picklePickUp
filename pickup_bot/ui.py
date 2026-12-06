@@ -1,8 +1,6 @@
 import asyncio
-import html
 import re
 import time
-from dataclasses import replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -10,14 +8,15 @@ from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
+from .cards import send_game_card
 from .connections import make_connections_router
 from .creation import close_draft, make_creation_router
-from .domain import announcement
+from .domain import DEFAULT_GAME_TITLE
 from .feedback import FeedbackForm, cancel_feedback, make_feedback_router
+from .game_edits import make_game_edit_router
 from .keyboards import BACK, HOME, kb
-from .organizers import enrich_organizer
 from .repository import SQLiteRepository
 from .venue_names import VenueNameResolver, enrich_game_venues
 
@@ -31,50 +30,6 @@ def make_router():
     private.message.filter(F.chat.type == ChatType.PRIVATE)
     private.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
 
-    async def card(message: Message, game_id: str, viewer_id: int, repo: SQLiteRepository,
-                   timezone: ZoneInfo, venue_resolver: VenueNameResolver | None) -> None:
-        game = await asyncio.to_thread(repo.get, game_id)
-        if not game:
-            await message.answer("Эта заявка не найдена.", reply_markup=HOME)
-            return
-        game, = await enrich_game_venues([game], repo, venue_resolver)
-        game = await enrich_organizer(game, repo, message.bot)
-        mine, people, delivery = await asyncio.to_thread(repo.details, game_id, viewer_id)
-        owner = viewer_id == game.owner_id
-        open_by_time = game.starts_at > time.time()
-        rows = []
-        if game.open and open_by_time and not owner and not mine:
-            rows.append((("Занять место", f"join:{game.id}"),))
-        if mine and game.status == "active" and open_by_time:
-            rows.append((("Отказаться от места", f"leave:{game.id}"),))
-        if owner and game.status == "active" and open_by_time:
-            rows.append((("Отменить игру", f"askcancel:{game.id}"),))
-        display = replace(game, status="expired") if not open_by_time and game.status == "active" else game
-        body = html.escape(announcement(display, timezone))
-        participants = None
-        if owner:
-            body += "\n\nТы организатор этой игры."
-            if people:
-                participants = "Записались через бота:\n" + "\n".join(
-                    f'• <a href="tg://user?id={uid}">{html.escape(name)}</a>'
-                    for uid, name in people
-                )
-            if delivery:
-                body += (
-                    f"\n\nОбъявления: отправлено {delivery['sent']} из {delivery['total']}."
-                    f" Ошибок доставки или обновления: {delivery['failed']}."
-                )
-        elif mine:
-            body += "\n\nТы участник этой игры."
-        keyboard = kb(*rows, BACK)
-        if mine and not owner:
-            keyboard.inline_keyboard.insert(-1, [InlineKeyboardButton(
-                text="Написать организатору", url=f"tg://user?id={game.owner_id}",
-            )])
-        await message.answer(body, parse_mode="HTML", reply_markup=keyboard)
-        if participants:
-            await message.answer(participants, parse_mode="HTML")
-
     @private.message(CommandStart())
     async def start(m: Message, command: CommandObject, repo: SQLiteRepository, timezone: ZoneInfo, state: FSMContext,
                     venue_resolver: VenueNameResolver | None):
@@ -82,7 +37,7 @@ def make_router():
         await m.answer("Меню", reply_markup=ReplyKeyboardRemove())
         arg = command.args or ""
         if arg.startswith("g_") and GAME_ID.fullmatch(arg[2:]):
-            await card(m, arg[2:], m.from_user.id, repo, timezone, venue_resolver)
+            await send_game_card(m, arg[2:], m.from_user.id, repo, timezone, venue_resolver)
         else:
             await m.answer("Подберём недостающих игроков на пиклбол.", reply_markup=HOME)
 
@@ -121,7 +76,8 @@ def make_router():
             when = datetime.fromtimestamp(game.starts_at, timezone).strftime("%d.%m %H:%M")
             status = f"мест: {game.available}" if game.available else "состав набран"
             venue = game.venue_title[:24]
-            rows.append(((f"{when} · {venue} · {game.level[:16]} · {status}", f"view:{game.id}"),))
+            title = f" · {game.title[:24]}" if game.title != DEFAULT_GAME_TITLE else ""
+            rows.append(((f"{when} · {venue}{title} · {game.level[:16]} · {status}", f"view:{game.id}"),))
         navigation = []
         if offset:
             navigation.append(("← Назад", f"events:{max(0, offset - 8)}"))
@@ -151,7 +107,8 @@ def make_router():
         rows = []
         for item in page_games:
             when = datetime.fromtimestamp(item.starts_at, timezone).strftime("%d.%m %H:%M")
-            rows.append(((f"{when} · {item.venue_title[:40]}", f"view:{item.id}"),))
+            title = f" · {item.title[:24]}" if item.title != DEFAULT_GAME_TITLE else ""
+            rows.append(((f"{when} · {item.venue_title[:40]}{title}", f"view:{item.id}"),))
         navigation = []
         if offset:
             navigation.append(("← Назад", f"mine:{role}:{max(0, offset - 8)}"))
@@ -195,9 +152,10 @@ def make_router():
                 "missing": "Заявка не найдена.",
             }
             await q.answer(messages[status], show_alert=True)
-        await card(q.message, game_id, user.id, repo, timezone, venue_resolver)
+        await send_game_card(q.message, game_id, user.id, repo, timezone, venue_resolver)
 
     private.include_router(make_creation_router())
+    private.include_router(make_game_edit_router())
     private.include_router(make_feedback_router())
     fallback = Router()
 
