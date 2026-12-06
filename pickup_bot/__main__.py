@@ -10,21 +10,29 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, TCPConnector
 from dotenv import load_dotenv
 
 from .delivery import TelegramDelivery
 from .repository import SQLiteRepository
 from .ui import make_router
+from .venue_names import GoogleMapsNameResolver, VenueNameResolver
 
 
-def make_dispatcher(repo, timezone, admin_id: int = 7225387624):
-    dp = Dispatcher(events_isolation=SimpleEventIsolation(), repo=repo, timezone=timezone, admin_id=admin_id)
+def make_dispatcher(repo: SQLiteRepository, timezone: ZoneInfo, admin_id: int = 7225387624,
+                    venue_resolver: VenueNameResolver | None = None) -> Dispatcher:
+    dp = Dispatcher(events_isolation=SimpleEventIsolation(), repo=repo, timezone=timezone,
+                    admin_id=admin_id, venue_resolver=venue_resolver)
     dp.include_router(make_router())
     return dp
 
 
-async def run(token, repo, timezone, admin_id):
-    async with Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True)) as bot:
+async def run(token: str, repo: SQLiteRepository, timezone: ZoneInfo, admin_id: int) -> None:
+    async with (
+        Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True)) as bot,
+        ClientSession(timeout=ClientTimeout(total=6), cookie_jar=DummyCookieJar(),
+                      connector=TCPConnector(limit=8, limit_per_host=4)) as maps_session,
+    ):
         profile = await bot.me()
         if (await bot.get_webhook_info()).url:
             raise SystemExit("У токена включён webhook. Для polling используй токен нового бота "
@@ -39,7 +47,7 @@ async def run(token, repo, timezone, admin_id):
              BotCommand(command="pickup_off", description="Выключить новые заявки здесь")],
             scope=BotCommandScopeAllGroupChats(),
         )
-        dp = make_dispatcher(repo, timezone, admin_id)
+        dp = make_dispatcher(repo, timezone, admin_id, GoogleMapsNameResolver(maps_session))
         worker = asyncio.create_task(TelegramDelivery(bot, repo, profile.username, timezone, admin_id).run())
         try:
             await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())

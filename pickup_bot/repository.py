@@ -1,9 +1,12 @@
 import sqlite3
 from contextlib import contextmanager, closing
 from pathlib import Path
+from typing import Literal
 
 from .domain import Delivery, Game, Venue
-from .venues import normalize_maps_url
+from .venues import normalize_maps_url, normalize_venue_name
+
+GameRole = Literal["organizer", "participant"]
 
 
 SCHEMA = """
@@ -35,6 +38,10 @@ CREATE TABLE IF NOT EXISTS venues(
     notice_message_id INTEGER,
     next_notice INTEGER NOT NULL DEFAULT 0,
     notice_attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS venue_names(
+    url TEXT PRIMARY KEY,
+    name TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS known_chats(
     chat_id INTEGER PRIMARY KEY,
@@ -72,10 +79,13 @@ CREATE TABLE IF NOT EXISTS deliveries(
     PRIMARY KEY(game_id, chat_id, topic_id)
 );
 """
+# The venue column contains either a URL or a name followed by a newline and URL.
 GAME_SELECT = """
-SELECT g.*, s.courts, s.ends_at,
+SELECT g.*, s.courts, s.ends_at, COALESCE(v.name, n.name) AS venue_name,
        (SELECT COUNT(*) FROM joins j WHERE j.game_id=g.id) AS joined
 FROM games g LEFT JOIN game_schedule s ON s.game_id=g.id
+LEFT JOIN venue_names n ON n.url=substr(g.venue, instr(g.venue, char(10)) + 1)
+LEFT JOIN venues v ON v.url=substr(g.venue, instr(g.venue, char(10)) + 1)
 """
 
 
@@ -212,6 +222,20 @@ class SQLiteRepository:
             ).fetchone()
             return Venue(**dict(row)) if row else None
 
+    def venue_name(self, url: str) -> str | None:
+        with closing(self._open()) as conn:
+            row = conn.execute(
+                "SELECT name FROM venues WHERE url=? AND name IS NOT NULL "
+                "UNION ALL SELECT name FROM venue_names WHERE url=? LIMIT 1", (url, url),
+            ).fetchone()
+            return row[0] if row else None
+
+    def save_venue_name(self, url: str, name: str) -> str:
+        name = normalize_venue_name(name)
+        with self._write() as conn:
+            conn.execute("INSERT OR IGNORE INTO venue_names VALUES (?,?)", (url, name))
+            return conn.execute("SELECT name FROM venue_names WHERE url=?", (url,)).fetchone()[0]
+
     def approved_venues(self, offset: int = 0, limit: int = 9) -> list[Venue]:
         with closing(self._open()) as conn:
             rows = conn.execute(
@@ -226,6 +250,11 @@ class SQLiteRepository:
             raise ValueError("Название должно содержать от 1 до 80 символов.")
         with self._write() as conn:
             result = conn.execute("UPDATE venues SET name=? WHERE id=? AND name IS NULL", (name, venue_id))
+            if result.rowcount:
+                conn.execute(
+                    "INSERT INTO venue_names(url, name) SELECT url, ? FROM venues WHERE id=? "
+                    "ON CONFLICT(url) DO UPDATE SET name=excluded.name", (name, venue_id),
+                )
             return bool(result.rowcount)
 
     def remember_venue_review(self, reviewer_id: int, message_id: int, venue_id: int) -> None:
@@ -306,13 +335,21 @@ class SQLiteRepository:
                 "WHERE status='active' AND starts_at<=?", (now,)
             )
 
-    def my_games(self, user_id):
+    def my_games(self, user_id: int, role: GameRole, offset: int = 0, limit: int = 9) -> list[Game]:
+        if role == "organizer":
+            condition = "g.owner_id=?"
+            parameters = (user_id, limit, offset)
+        elif role == "participant":
+            condition = ("g.owner_id<>? AND EXISTS("
+                         "SELECT 1 FROM joins j WHERE j.game_id=g.id AND j.user_id=?)")
+            parameters = (user_id, user_id, limit, offset)
+        else:
+            raise ValueError("Неизвестная роль в игре.")
         with closing(self._open()) as conn:
             rows = conn.execute(
-                GAME_SELECT + " WHERE g.owner_id=? OR EXISTS("
-                "SELECT 1 FROM joins j WHERE j.game_id=g.id AND j.user_id=?) "
-                "ORDER BY (g.status='active') DESC, g.starts_at DESC LIMIT 12",
-                (user_id, user_id),
+                GAME_SELECT + " WHERE " + condition +
+                " ORDER BY (g.status='active') DESC, g.starts_at DESC, g.id LIMIT ? OFFSET ?",
+                parameters,
             )
             return [Game(**{k: row[k] for k in Game.__dataclass_fields__}) for row in rows]
 

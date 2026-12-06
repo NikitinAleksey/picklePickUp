@@ -38,6 +38,11 @@ BOT_INFO = BotFullInfo(
 )
 
 
+class FixedVenueNameResolver:
+    async def resolve(self, url: str) -> str | None:
+        return "Test court"
+
+
 class TelegramStub(BaseSession):
     def __init__(self):
         super().__init__()
@@ -71,13 +76,13 @@ class TelegramStub(BaseSession):
         return True
 
 
-class FlowTests(unittest.IsolatedAsyncioTestCase):
+class BotFlowCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.repo = SQLiteRepository(Path(self.tmp.name) / "test.sqlite3")
         self.repo.initialize()
-        self.dp = make_dispatcher(self.repo, TZ)
+        self.dp = make_dispatcher(self.repo, TZ, venue_resolver=FixedVenueNameResolver())
         self.transport = TelegramStub()
         self.bot = Bot("123456:inert-test-token", session=self.transport)
         self.sequence = 0
@@ -167,6 +172,8 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
             await self.click("Опубликовать")
         return tomorrow
 
+
+class FlowTests(BotFlowCase):
     async def test_full_creation_separates_courts_capacity_and_time_interval(self):
         self.repo.enable(-100, 73)
         self.repo.enable(-200, 0)
@@ -189,7 +196,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         await self.booking(custom=True)
         game, = self.repo.upcoming(int(time.time()))
         self.assertEqual(game.level, "Любители <плюс>")
-        self.assertEqual(game.venue, URL)
+        self.assertEqual(game.venue, "Test court\n" + URL)
         self.assertEqual(self.repo.approved_venues(), [])
         await self.feed(text=f"/start g_{game.id}", uid=99)
         self.assertIn("Любители &lt;плюс&gt;", self.sent(99)[-1][0].text)
