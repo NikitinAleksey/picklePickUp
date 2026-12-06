@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -15,17 +16,20 @@ from aiogram.exceptions import (
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 from .domain import announcement
+from .repository import SQLiteRepository
 
 log = logging.getLogger(__name__)
 
 
 class TelegramDelivery:
-    def __init__(self, bot: Bot, repository, username, timezone):
+    def __init__(self, bot: Bot, repository: SQLiteRepository, username: str,
+                 timezone: ZoneInfo, admin_id: int | None = None):
         self.bot = bot
         self.repository = repository
         self.username = username
         self.timezone = timezone
         self.pause_until = 0
+        self.admin_id = admin_id
 
     def keyboard(self, game):
         if not game.open:
@@ -40,6 +44,9 @@ class TelegramDelivery:
     async def iteration(self):
         now = int(time.time())
         await asyncio.to_thread(self.repository.expire, now)
+        if now < self.pause_until:
+            return
+        await self.notify_venues(now)
         if now < self.pause_until:
             return
         for delivery in await asyncio.to_thread(self.repository.pending, now):
@@ -84,6 +91,30 @@ class TelegramDelivery:
                 await self.failed(delivery, exc)
                 continue
             await asyncio.to_thread(self.repository.delivered, delivery, message_id, game.revision)
+
+    async def notify_venues(self, now: int) -> None:
+        if self.admin_id is None:
+            return
+        for venue in await asyncio.to_thread(self.repository.pending_venues, now):
+            try:
+                message = await self.bot.send_message(
+                    chat_id=self.admin_id,
+                    text=(f"Предложена площадка пользователем {venue.submitted_by}:\n{venue.url}\n\n"
+                          "Ссылку можно использовать в игре сразу. Добавить площадку в быстрый выбор?"),
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="Добавить", callback_data=f"venueadd:{venue.id}"),
+                    ]]),
+                )
+            except TelegramRetryAfter as exc:
+                self.pause_until = now + int(exc.retry_after) + 1
+                await asyncio.to_thread(self.repository.retry_venue_notice, venue.id, self.pause_until)
+                return
+            except TelegramAPIError as exc:
+                log.warning("Venue notification failed: %s", type(exc).__name__)
+                delay = min(300, 2 ** min(venue.notice_attempts + 1, 9))
+                await asyncio.to_thread(self.repository.retry_venue_notice, venue.id, now + delay)
+                continue
+            await asyncio.to_thread(self.repository.venue_notified, venue.id, message.message_id)
 
     async def failed(self, delivery, exc, permanent=False):
         # Do not log exception URLs or sensitive payloads.
