@@ -151,6 +151,8 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -158,6 +160,12 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Local bot data, including SQLite journal/WAL files
+/data/
+*.sqlite*
+*.db
+*.db-*
 
 # Conda environments
 conda-meta/
