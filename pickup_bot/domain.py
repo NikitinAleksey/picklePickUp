@@ -2,6 +2,24 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+DEFAULT_GAME_TITLE = "Добор игроков"
+
+
+def normalize_game_title(value: str) -> str:
+    title = " ".join(value.split())
+    if not 1 <= len(title) <= 80:
+        raise ValueError("Название должно содержать от 1 до 80 символов.")
+    return title
+
+
+def normalize_game_comment(value: str | None) -> str | None:
+    comment = value.strip() if value is not None else None
+    if comment == "":
+        return None
+    if comment is not None and len(comment) > 500:
+        raise ValueError("Комментарий должен быть не длиннее 500 символов.")
+    return comment
+
 
 @dataclass(frozen=True, slots=True)
 class Game:
@@ -20,6 +38,8 @@ class Game:
     venue_name: str | None = None
     owner_name: str | None = None
     estimated_price: str | None = None
+    title: str = DEFAULT_GAME_TITLE
+    comment: str | None = None
 
     @property
     def venue_url(self) -> str | None:
@@ -99,6 +119,7 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
     courts = f"Кортов: {game.courts}\n" if game.courts is not None else ""
     organizer = f"Организатор: {game.owner_name}\n" if game.owner_name else ""
     price = game.estimated_price if game.estimated_price is not None else "не указана"
+    comment = f"\n\nКомментарий:\n{game.comment}" if game.comment is not None else ""
     if game.status == "cancelled":
         status = "❌ Игра отменена"
     elif game.status == "expired":
@@ -108,9 +129,9 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
     else:
         status = f"🟢 Свободных мест: {game.available}"
     return (
-        f"🏓 Пиклбол: добор игроков\n\n"
+        f"🏓 {game.title}\n\n"
         f"📅 {start}\n📍 {game.venue_display}\n"
         f"{courts}Уровень: {game.level}\n{organizer}"
         f"Примерная цена с человека: {price}\n"
-        f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}"
+        f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}{comment}"
     )

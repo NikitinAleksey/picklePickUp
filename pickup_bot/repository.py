@@ -3,10 +3,14 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 from typing import Literal
 
-from .domain import Delivery, FeedbackMessage, Game, Venue
+from .domain import (
+    DEFAULT_GAME_TITLE, Delivery, FeedbackMessage, Game, Venue,
+    normalize_game_comment, normalize_game_title,
+)
 from .venues import normalize_maps_url, normalize_venue_name
 
 GameRole = Literal["organizer", "participant"]
+GameTextField = Literal["title", "comment"]
 
 
 SCHEMA = """
@@ -50,6 +54,11 @@ CREATE TABLE IF NOT EXISTS organizers(
 CREATE TABLE IF NOT EXISTS game_prices(
     game_id TEXT PRIMARY KEY REFERENCES games(id),
     price TEXT NOT NULL CHECK(length(price) BETWEEN 1 AND 120)
+);
+CREATE TABLE IF NOT EXISTS game_descriptions(
+    game_id TEXT PRIMARY KEY REFERENCES games(id),
+    title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 80),
+    comment TEXT CHECK(comment IS NULL OR length(comment) BETWEEN 1 AND 500)
 );
 CREATE TABLE IF NOT EXISTS feedback(
     id INTEGER PRIMARY KEY,
@@ -102,14 +111,22 @@ CREATE TABLE IF NOT EXISTS deliveries(
 # The venue column contains either a URL or a name followed by a newline and URL.
 GAME_SELECT = """
 SELECT g.*, s.courts, s.ends_at, COALESCE(v.name, n.name) AS venue_name,
-       o.name AS owner_name, p.price AS estimated_price,
+       o.name AS owner_name, p.price AS estimated_price, d.title, d.comment,
        (SELECT COUNT(*) FROM joins j WHERE j.game_id=g.id) AS joined
 FROM games g LEFT JOIN game_schedule s ON s.game_id=g.id
 LEFT JOIN venue_names n ON n.url=substr(g.venue, instr(g.venue, char(10)) + 1)
 LEFT JOIN venues v ON v.url=substr(g.venue, instr(g.venue, char(10)) + 1)
 LEFT JOIN organizers o ON o.user_id=g.owner_id
 LEFT JOIN game_prices p ON p.game_id=g.id
+LEFT JOIN game_descriptions d ON d.game_id=g.id
 """
+
+
+def _game_from_row(row: sqlite3.Row) -> Game:
+    fields = {key: row[key] for key in Game.__dataclass_fields__}
+    if fields["title"] is None:
+        fields["title"] = DEFAULT_GAME_TITLE
+    return Game(**fields)
 
 
 class SQLiteRepository:
@@ -142,7 +159,7 @@ class SQLiteRepository:
     @staticmethod
     def _game(conn, game_id):
         row = conn.execute(GAME_SELECT + " WHERE g.id=?", (game_id,)).fetchone()
-        return Game(**{key: row[key] for key in Game.__dataclass_fields__}) if row else None
+        return _game_from_row(row) if row else None
 
     def get(self, game_id):
         with closing(self._open()) as conn:
@@ -171,7 +188,9 @@ class SQLiteRepository:
 
     def create(self, *, game_id, owner_id, assembled, capacity, level, venue, starts_at, now,
                courts: int | None = None, ends_at: int | None = None, owner_name: str | None = None,
-               estimated_price: str | None = None):
+               estimated_price: str | None = None, title: str = DEFAULT_GAME_TITLE, comment: str | None = None):
+        title = normalize_game_title(title)
+        comment = normalize_game_comment(comment)
         if not 1 <= assembled < capacity <= 24:
             raise ValueError("Нужно свободное место; максимальный состав — от 2 до 24 человек.")
         if courts is not None or ends_at is not None:
@@ -207,6 +226,7 @@ class SQLiteRepository:
                 conn.execute("INSERT INTO game_schedule VALUES (?,?,?)", (game_id, courts, ends_at))
             if estimated_price is not None:
                 conn.execute("INSERT INTO game_prices VALUES (?,?)", (game_id, estimated_price))
+            conn.execute("INSERT INTO game_descriptions VALUES (?,?,?)", (game_id, title, comment))
             conn.executemany(
                 "INSERT INTO deliveries(game_id, chat_id, topic_id) VALUES(?,?,?)",
                 [(game_id, row["chat_id"], row["topic_id"]) for row in targets],
@@ -229,7 +249,7 @@ class SQLiteRepository:
                 GAME_SELECT + " WHERE g.status='active' AND g.starts_at>? "
                 "ORDER BY g.starts_at, g.id LIMIT ? OFFSET ?", (now, limit, offset),
             )
-            return [Game(**{key: row[key] for key in Game.__dataclass_fields__}) for row in rows]
+            return [_game_from_row(row) for row in rows]
 
     def remember_chat(self, chat_id: int, title: str, is_forum: bool) -> None:
         with self._write() as conn:
@@ -418,7 +438,36 @@ class SQLiteRepository:
                 " ORDER BY (g.status='active') DESC, g.starts_at DESC, g.id LIMIT ? OFFSET ?",
                 parameters,
             )
-            return [Game(**{k: row[k] for k in Game.__dataclass_fields__}) for row in rows]
+            return [_game_from_row(row) for row in rows]
+
+    def update_game_text(self, game_id: str, owner_id: int, field: GameTextField,
+                         value: str | None, now: int) -> str:
+        if field == "title":
+            if value is None:
+                raise ValueError("У игры должно быть название.")
+            value = normalize_game_title(value)
+        elif field == "comment":
+            value = normalize_game_comment(value)
+        else:
+            raise ValueError("Неизвестное поле игры.")
+        with self._write() as conn:
+            game = self._game(conn, game_id)
+            if game is None:
+                return "missing"
+            if game.owner_id != owner_id:
+                return "forbidden"
+            if game.status != "active" or game.starts_at <= now:
+                return "closed"
+            if getattr(game, field) == value:
+                return "unchanged"
+            title = value if field == "title" else game.title
+            comment = value if field == "comment" else game.comment
+            conn.execute(
+                "INSERT INTO game_descriptions VALUES (?,?,?) ON CONFLICT(game_id) "
+                "DO UPDATE SET title=excluded.title, comment=excluded.comment", (game_id, title, comment),
+            )
+            self._revise(conn, game_id)
+            return "updated"
 
     def details(self, game_id, viewer_id):
         with closing(self._open()) as conn:
