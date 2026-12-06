@@ -43,6 +43,14 @@ CREATE TABLE IF NOT EXISTS venue_names(
     url TEXT PRIMARY KEY,
     name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS organizers(
+    user_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS game_prices(
+    game_id TEXT PRIMARY KEY REFERENCES games(id),
+    price TEXT NOT NULL CHECK(length(price) BETWEEN 1 AND 120)
+);
 CREATE TABLE IF NOT EXISTS known_chats(
     chat_id INTEGER PRIMARY KEY,
     title TEXT NOT NULL,
@@ -82,10 +90,13 @@ CREATE TABLE IF NOT EXISTS deliveries(
 # The venue column contains either a URL or a name followed by a newline and URL.
 GAME_SELECT = """
 SELECT g.*, s.courts, s.ends_at, COALESCE(v.name, n.name) AS venue_name,
+       o.name AS owner_name, p.price AS estimated_price,
        (SELECT COUNT(*) FROM joins j WHERE j.game_id=g.id) AS joined
 FROM games g LEFT JOIN game_schedule s ON s.game_id=g.id
 LEFT JOIN venue_names n ON n.url=substr(g.venue, instr(g.venue, char(10)) + 1)
 LEFT JOIN venues v ON v.url=substr(g.venue, instr(g.venue, char(10)) + 1)
+LEFT JOIN organizers o ON o.user_id=g.owner_id
+LEFT JOIN game_prices p ON p.game_id=g.id
 """
 
 
@@ -147,7 +158,8 @@ class SQLiteRepository:
             )
 
     def create(self, *, game_id, owner_id, assembled, capacity, level, venue, starts_at, now,
-               courts: int | None = None, ends_at: int | None = None):
+               courts: int | None = None, ends_at: int | None = None, owner_name: str | None = None,
+               estimated_price: str | None = None):
         if not 1 <= assembled < capacity <= 24:
             raise ValueError("Нужно свободное место; максимальный состав — от 2 до 24 человек.")
         if courts is not None or ends_at is not None:
@@ -168,6 +180,12 @@ class SQLiteRepository:
             targets = conn.execute("SELECT chat_id, topic_id FROM targets").fetchall()
             if not targets:
                 return "no_targets", 0
+            if owner_name is not None:
+                owner_name = " ".join(owner_name.split())
+                if not 1 <= len(owner_name) <= 120:
+                    raise ValueError("Имя организатора должно содержать от 1 до 120 символов.")
+                conn.execute("INSERT INTO organizers VALUES (?,?) ON CONFLICT(user_id) "
+                             "DO UPDATE SET name=excluded.name", (owner_id, owner_name))
             conn.execute(
                 "INSERT INTO games(id, owner_id, assembled, capacity, level, venue, starts_at, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -175,11 +193,23 @@ class SQLiteRepository:
             )
             if courts is not None:
                 conn.execute("INSERT INTO game_schedule VALUES (?,?,?)", (game_id, courts, ends_at))
+            if estimated_price is not None:
+                conn.execute("INSERT INTO game_prices VALUES (?,?)", (game_id, estimated_price))
             conn.executemany(
                 "INSERT INTO deliveries(game_id, chat_id, topic_id) VALUES(?,?,?)",
                 [(game_id, row["chat_id"], row["topic_id"]) for row in targets],
             )
             return "created", len(targets)
+
+    def save_organizer_name(self, user_id: int, name: str) -> str:
+        name = " ".join(name.split())
+        if not 1 <= len(name) <= 120:
+            raise ValueError("Имя организатора должно содержать от 1 до 120 символов.")
+        with self._write() as conn:
+            inserted = conn.execute("INSERT OR IGNORE INTO organizers VALUES (?,?)", (user_id, name))
+            if inserted.rowcount:
+                conn.execute("UPDATE games SET revision=revision+1 WHERE owner_id=? AND status='active'", (user_id,))
+            return conn.execute("SELECT name FROM organizers WHERE user_id=?", (user_id,)).fetchone()[0]
 
     def upcoming(self, now: int, offset: int = 0, limit: int = 9) -> list[Game]:
         with closing(self._open()) as conn:

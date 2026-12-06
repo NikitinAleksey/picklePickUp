@@ -11,8 +11,8 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import GetChatAdministrators, GetMe, SendMessage
-from aiogram.types import BotFullInfo, ChatMemberOwner, Message, Update, User
+from aiogram.methods import GetChat, GetChatAdministrators, GetMe, SendMessage
+from aiogram.types import BotFullInfo, ChatFullInfo, ChatMemberOwner, Message, Update, User
 from aiogram_calendar import SimpleCalendarCallback
 from aiogram_calendar.schemas import SimpleCalAct
 
@@ -49,6 +49,7 @@ class TelegramStub(BaseSession):
         self.calls = []
         self.messages = []
         self.fail_admin = False
+        self.fail_profiles = False
 
     async def close(self):
         pass
@@ -61,6 +62,15 @@ class TelegramStub(BaseSession):
         self.calls.append(method)
         if isinstance(method, GetMe):
             return BOT_INFO
+        if isinstance(method, GetChat):
+            if self.fail_profiles:
+                raise TelegramForbiddenError(method=method, message="Forbidden")
+            return ChatFullInfo(
+                id=method.chat_id, type="private", first_name="Организатор", last_name="Игры",
+                accent_color_id=0, max_reaction_count=0,
+                accepted_gift_types={"unlimited_gifts": False, "limited_gifts": False, "unique_gifts": False,
+                                     "premium_subscription": False, "gifts_from_channels": False},
+            )
         if isinstance(method, GetChatAdministrators):
             return [ChatMemberOwner(user=User(id=OWNER, is_bot=False, first_name="Owner"), is_anonymous=False)]
         if isinstance(method, SendMessage):
@@ -92,10 +102,10 @@ class BotFlowCase(unittest.IsolatedAsyncioTestCase):
         await self.bot.session.close()
 
     async def feed(self, text=None, callback=None, uid=OWNER, chat_id=None, topic=None,
-                   forum=False, message_id=1, forwarded=False, reply_to=None, sender_chat=None):
+                   forum=False, message_id=1, forwarded=False, reply_to=None, sender_chat=None, first_name="User"):
         self.sequence += 1
         chat_id = uid if chat_id is None else chat_id
-        user = {"id": uid, "is_bot": False, "first_name": "User"}
+        user = {"id": uid, "is_bot": False, "first_name": first_name}
         chat = {"id": chat_id, "type": "private" if chat_id > 0 else "supergroup"}
         if chat_id < 0:
             chat.update(title="Пиклбол", is_forum=forum)
@@ -155,7 +165,7 @@ class BotFlowCase(unittest.IsolatedAsyncioTestCase):
         await self.feed(callback=f"capacity:{capacity}")
         await self.feed(callback=f"assembled:{assembled}")
 
-    async def booking(self, *, custom=False, publish=True):
+    async def booking(self, *, custom=False, publish=True, estimated_price="150000 VND за всю игру", organizer_name="User"):
         await self.counts()
         if custom:
             await self.click("Свой вариант")
@@ -168,6 +178,7 @@ class BotFlowCase(unittest.IsolatedAsyncioTestCase):
         await self.choose_day(tomorrow)
         await self.feed("19:00")
         await self.feed("20:30")
+        await self.feed(estimated_price, first_name=organizer_name)
         if publish:
             await self.click("Опубликовать")
         return tomorrow

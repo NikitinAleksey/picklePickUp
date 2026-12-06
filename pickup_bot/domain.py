@@ -18,6 +18,8 @@ class Game:
     courts: int | None = None
     ends_at: int | None = None
     venue_name: str | None = None
+    owner_name: str | None = None
+    estimated_price: str | None = None
 
     @property
     def venue_url(self) -> str | None:
@@ -85,6 +87,8 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
         same_day = end.date() == datetime.fromtimestamp(game.starts_at, tz).date()
         start += "–" + end.strftime("%H:%M" if same_day else "%d.%m в %H:%M")
     courts = f"Кортов: {game.courts}\n" if game.courts is not None else ""
+    organizer = f"Организатор: {game.owner_name}\n" if game.owner_name else ""
+    price = game.estimated_price if game.estimated_price is not None else "не указана"
     if game.status == "cancelled":
         status = "❌ Игра отменена"
     elif game.status == "expired":
@@ -96,6 +100,7 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
     return (
         f"🏓 Пиклбол: добор игроков\n\n"
         f"📅 {start}\n📍 {game.venue_display}\n"
-        f"{courts}Уровень: {game.level}\n"
+        f"{courts}Уровень: {game.level}\n{organizer}"
+        f"Примерная цена с человека: {price}\n"
         f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}"
     )

@@ -10,12 +10,13 @@ from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, ReplyKeyboardRemove
 
 from .connections import make_connections_router
 from .creation import close_draft, make_creation_router
 from .domain import announcement
 from .keyboards import BACK, HOME, kb
+from .organizers import enrich_organizer
 from .repository import SQLiteRepository
 from .venue_names import VenueNameResolver, enrich_game_venues
 
@@ -36,6 +37,7 @@ def make_router():
             await message.answer("Эта заявка не найдена.", reply_markup=HOME)
             return
         game, = await enrich_game_venues([game], repo, venue_resolver)
+        game = await enrich_organizer(game, repo, message.bot)
         mine, people, delivery = await asyncio.to_thread(repo.details, game_id, viewer_id)
         owner = viewer_id == game.owner_id
         open_by_time = game.starts_at > time.time()
@@ -63,7 +65,12 @@ def make_router():
                 )
         elif mine:
             body += "\n\nТы участник этой игры."
-        await message.answer(body, parse_mode="HTML", reply_markup=kb(*rows, BACK))
+        keyboard = kb(*rows, BACK)
+        if mine and not owner:
+            keyboard.inline_keyboard.insert(-1, [InlineKeyboardButton(
+                text="Написать организатору", url=f"tg://user?id={game.owner_id}",
+            )])
+        await message.answer(body, parse_mode="HTML", reply_markup=keyboard)
         if participants:
             await message.answer(participants, parse_mode="HTML")
 

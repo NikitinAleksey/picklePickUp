@@ -33,6 +33,12 @@ class GameDraft(BaseModel):
     venue: str = Field(min_length=1, max_length=2200, description="Название площадки из ссылки или от пользователя и проверенная ссылка Google Maps.")
     starts_at: int = Field(description="Начало игры, Unix-время в секундах, выбранное по местному времени Нячанга.")
     ends_at: int = Field(description="Окончание игры, Unix-время в секундах; может приходиться на следующий день.")
+    owner_name: str | None = Field(default=None, min_length=1, max_length=120,
+                                  description="Имя организатора из Telegram-профиля, до 120 символов; None, если имя ещё не сохранено.")
+    estimated_price: str | None = Field(
+        default=None, min_length=1, max_length=120,
+        description="Текст организатора о примерной цене за одного человека: сумма или диапазон, валюта и период; None у старой игры.",
+    )
 
     @model_validator(mode="after")
     def check_game(self):
@@ -62,6 +68,7 @@ class Draft(StatesGroup):
     day = State()
     start_time = State()
     end_time = State()
+    price = State()
     confirm = State()
 
 
@@ -353,7 +360,24 @@ def make_creation_router() -> Router:
         if m.text not in choices:
             await m.answer("Выбери время окончания кнопкой, позже начала игры.", reply_markup=time_keyboard(choices))
             return
-        data = await state.update_data(ends_at=choices[m.text], game_id=secrets.token_hex(8))
+        await state.update_data(ends_at=choices[m.text])
+        await state.set_state(Draft.price)
+        await m.answer("Укажи примерную цену с человека: сумму или диапазон, валюту и за какой период.\n"
+                       "Например: «150000 VND за всю игру». Для отмены — /cancel.",
+                       reply_markup=ReplyKeyboardRemove())
+
+    @router.message(Draft.price, F.text)
+    async def price(m: Message, state: FSMContext, timezone: ZoneInfo):
+        value = " ".join(m.text.split())
+        if not 1 <= len(value) <= 120:
+            await m.answer("Укажи примерную цену текстом от 1 до 120 символов.", reply_markup=ABORT)
+            return
+        owner_name = " ".join(m.from_user.full_name.split())[:120] or None
+        data = await state.update_data(estimated_price=value, game_id=secrets.token_hex(8), owner_name=owner_name)
+        if data["starts_at"] <= time.time():
+            await m.answer("Начало игры уже прошло. Выбери новую дату.")
+            await ask_day(m, state, timezone)
+            return
         draft = GameDraft.model_validate(data)
         await state.set_state(Draft.confirm)
         await m.answer("Проверь заявку перед публикацией.", reply_markup=ReplyKeyboardRemove())
