@@ -40,7 +40,11 @@ class BotSmokeTests(unittest.TestCase):
         self.assertEqual(result, ("created", 1))
 
         status, game = self.repo.membership(game_id, 2, "Player", True, now)
-        self.assertEqual(status, "joined")
+        self.assertEqual(status, "requested")
+        self.assertEqual(game.available, 1)
+        item, = self.repo.pending_participants(game_id, 2)
+        self.assertEqual(self.repo.decide_participation(item.id, 1, True, now), "accepted")
+        game = self.repo.get(game_id)
         self.assertEqual(game.available, 0)
 
         reopened = SQLiteRepository(self.database)

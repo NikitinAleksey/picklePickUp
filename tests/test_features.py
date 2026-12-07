@@ -102,7 +102,8 @@ class BotFlowCase(unittest.IsolatedAsyncioTestCase):
         await self.bot.session.close()
 
     async def feed(self, text=None, callback=None, uid=OWNER, chat_id=None, topic=None,
-                   forum=False, message_id=1, forwarded=False, reply_to=None, sender_chat=None, first_name="User"):
+                   forum=False, message_id=1, forwarded=False, reply_to=None, sender_chat=None, first_name="User",
+                   users_shared=None):
         self.sequence += 1
         chat_id = uid if chat_id is None else chat_id
         user = {"id": uid, "is_bot": False, "first_name": first_name}
@@ -111,6 +112,9 @@ class BotFlowCase(unittest.IsolatedAsyncioTestCase):
             chat.update(title="Пиклбол", is_forum=forum)
         message = {"message_id": message_id, "date": int(time.time()), "chat": chat,
                    "from": BOT.model_dump() if callback else user, "text": text or "Меню"}
+        if users_shared is not None:
+            message.pop("text")
+            message["users_shared"] = users_shared
         if topic is not None:
             message.update(is_topic_message=True, message_thread_id=topic)
         if forwarded:
@@ -159,14 +163,24 @@ class BotFlowCase(unittest.IsolatedAsyncioTestCase):
                     return
         self.fail("Date button missing")
 
-    async def counts(self, courts=3, capacity=14, assembled=10):
+    async def counts(self, courts=3, capacity=14, owner_participates=True, invitees=()):
         await self.feed(callback="new")
         await self.feed(callback=f"courts:{courts}")
         await self.feed(callback=f"capacity:{capacity}")
-        await self.feed(callback=f"assembled:{assembled}")
+        await self.feed(callback="owner_play:yes" if owner_participates else "owner_play:no")
+        if invitees:
+            data = await self.state().get_data()
+            await self.feed(users_shared={"request_id": data["player_request_id"], "users": invitees})
+        await self.feed("Продолжить")
 
-    async def booking(self, *, custom=False, publish=True, estimated_price="150000 VND за всю игру", organizer_name="User"):
-        await self.counts()
+    def approve_request(self, game_id, user_id):
+        game = self.repo.get(game_id)
+        item, = self.repo.pending_participants(game_id, user_id)
+        self.assertEqual(self.repo.decide_participation(item.id, game.owner_id, True, int(time.time())), "accepted")
+
+    async def booking(self, *, custom=False, publish=True, estimated_price="150000 VND за всю игру", organizer_name="User",
+                      owner_participates=True, invitees=(), capacity=14):
+        await self.counts(capacity=capacity, owner_participates=owner_participates, invitees=invitees)
         if custom:
             await self.click("Свой вариант")
             await self.feed("Любители <плюс>")
@@ -190,7 +204,7 @@ class FlowTests(BotFlowCase):
         self.repo.enable(-200, 0)
         tomorrow = await self.booking()
         game, = self.repo.upcoming(int(time.time()))
-        self.assertEqual((game.courts, game.capacity, game.assembled, game.available), (3, 14, 10, 4))
+        self.assertEqual((game.courts, game.capacity, game.assembled, game.joined, game.available), (3, 14, 0, 1, 13))
         self.assertEqual(game.ends_at - game.starts_at, 90 * 60)
         self.assertEqual(datetime.fromtimestamp(game.starts_at, TZ).date(), tomorrow)
         self.assertEqual(game.level, "2.6–3.0")
@@ -221,8 +235,9 @@ class FlowTests(BotFlowCase):
         self.assertEqual(await self.state().get_state(), Draft.capacity.state)
         await self.feed(callback="capacity:14")
         await self.feed(callback="assembled:14")
-        self.assertEqual(await self.state().get_state(), Draft.assembled.state)
-        await self.feed(callback="assembled:10")
+        self.assertEqual(await self.state().get_state(), Draft.owner_participates.state)
+        await self.feed(callback="owner_play:yes")
+        await self.feed("Продолжить")
         await self.click("2.0–2.2")
         await self.click("Новая площадка — ссылка Google Maps")
         for value in ("Корт у моря", "https://example.com/maps", "https://www.google.com.evil/maps/x"):
@@ -364,11 +379,14 @@ class FlowTests(BotFlowCase):
         game, = self.repo.upcoming(int(time.time()))
         delivery = TelegramDelivery(self.bot, self.repo, "TestBot", TZ)
         await delivery.iteration()
+        for uid in range(100, 121):
+            self.repo.membership(game.id, uid, "Player", True, int(time.time()))
         def join(uid):
-            return self.repo.membership(game.id, uid, "Player", True, int(time.time()))[0]
+            item, = self.repo.pending_participants(game.id, uid)
+            return self.repo.decide_participation(item.id, OWNER, True, int(time.time()))
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(join, range(100, 112)))
-        self.assertEqual(results.count("joined"), 4)
+            results = list(pool.map(join, range(100, 121)))
+        self.assertEqual(results.count("accepted"), 13)
         self.assertEqual(results.count("full"), 8)
         await self.feed(callback=f"join:{game.id}", uid=300)
         self.assertEqual(self.repo.get(game.id).available, 0)
@@ -381,8 +399,9 @@ class FlowTests(BotFlowCase):
         self.repo.enable(-100, 0)
         await self.booking()
         game, = self.repo.upcoming(int(time.time()))
-        for uid in range(100, 104):
+        for uid in range(100, 113):
             self.repo.membership(game.id, uid, "Player", True, int(time.time()))
+            self.approve_request(game.id, uid)
         await self.feed(callback="events:0", uid=99)
         keyboard = self.sent(99)[-1][0].reply_markup
         self.assertIn("состав набран", keyboard.inline_keyboard[0][0].text)
@@ -466,4 +485,6 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual((game.venue, game.available), ("Old court", 1))
             self.assertIsNone(game.courts)
             self.assertIsNone(game.ends_at)
-            self.assertEqual(repo.membership(game.id, 99, "Player", True, 2)[0], "joined")
+            self.assertEqual(repo.membership(game.id, 99, "Player", True, 2)[0], "requested")
+            item, = repo.pending_participants(game.id, 99)
+            self.assertEqual(repo.decide_participation(item.id, 10, True, 2), "accepted")
