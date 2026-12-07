@@ -107,6 +107,7 @@ class RoleAndNameTests(BotFlowCase):
         self.create_game("b" * 16, 99)
         self.create_game("c" * 16, 77)
         self.repo.membership("b" * 16, OWNER, "User", True, int(time.time()))
+        self.approve_request("b" * 16, OWNER)
         resolver = NamedResolver({SHORT_URL: "Pickleball Signal 132"})
         self.dp = make_dispatcher(self.repo, TZ, venue_resolver=resolver)
         await self.feed(callback="mine:organizer:0")
@@ -198,6 +199,7 @@ class RoleAndNameTests(BotFlowCase):
         for index in range(10):
             self.create_game(f"{index:016x}", 100 + index, "Известный корт")
             self.repo.membership(f"{index:016x}", OWNER, "User", True, now)
+            self.approve_request(f"{index:016x}", OWNER)
         self.create_game("f" * 16, OWNER, "Свой корт")
         await self.feed(callback="mine:participant:0")
         first = {button.callback_data for button in self.game_buttons()}

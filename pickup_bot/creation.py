@@ -13,7 +13,8 @@ from aiogram_calendar import SimpleCalendarCallback
 from aiogram_calendar.schemas import SimpleCalAct
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from .domain import DEFAULT_GAME_TITLE, Game, announcement, normalize_game_comment, normalize_game_title
+from .domain import DEFAULT_GAME_TITLE, Game, Player, announcement, normalize_game_comment, normalize_game_title
+from .participants import ask_player_selection, selected_players
 from .keyboards import ABORT, HOME, kb
 from .repository import SQLiteRepository
 from .scheduling import CANCEL, GameCalendar, end_times, start_times, time_keyboard
@@ -28,7 +29,9 @@ class GameDraft(BaseModel):
     game_id: str = Field(pattern=r"^[a-f0-9]{16}$", description="Случайный идентификатор текущего черновика игры.")
     courts: int = Field(ge=1, le=2**63 - 1, description="Количество кортов, указанное организатором; не определяет состав.")
     capacity: int = Field(ge=2, le=24, description="Максимальный состав игры, включая играющих и отдыхающих, в людях.")
-    assembled: int = Field(ge=1, description="Число уже зарегистрированных вне бота участников, включая организатора.")
+    owner_participates: bool = Field(default=True, description="Участвует ли организатор в игре; по умолчанию занимает одно место.")
+    invitees: list[Player] = Field(default_factory=list, max_length=24,
+                                  description="Выбранные в Telegram люди, которым после публикации отправятся приглашения; пока не входят в состав.")
     level: str = Field(min_length=1, max_length=80, description="Выбранный диапазон уровня или собственный текст организатора.")
     venue: str = Field(min_length=1, max_length=2200, description="Название площадки из ссылки или от пользователя и проверенная ссылка Google Maps.")
     starts_at: int = Field(description="Начало игры, Unix-время в секундах, выбранное по местному времени Нячанга.")
@@ -46,8 +49,10 @@ class GameDraft(BaseModel):
 
     @model_validator(mode="after")
     def check_game(self):
-        if self.assembled >= self.capacity:
-            raise ValueError("Для добора должно остаться хотя бы одно свободное место.")
+        if len(self.invitees) + int(self.owner_participates) > self.capacity:
+            raise ValueError("Число приглашений превышает максимальный состав.")
+        if len({p.user_id for p in self.invitees}) != len(self.invitees):
+            raise ValueError("В приглашениях есть повторяющиеся участники.")
         if self.starts_at % 1800 or self.ends_at % 1800:
             raise ValueError("Шаг времени — 30 минут.")
         if not self.starts_at < self.ends_at <= self.starts_at + 86400:
@@ -55,15 +60,17 @@ class GameDraft(BaseModel):
         return self
 
     def preview(self, owner_id: int) -> Game:
-        return Game(id=self.game_id, owner_id=owner_id, status="active", revision=1, joined=0,
-                    **self.model_dump(exclude={"game_id"}))
+        return Game(id=self.game_id, owner_id=owner_id, status="active", revision=1,
+                    assembled=0, joined=int(self.owner_participates), named_roster=True,
+                    **self.model_dump(exclude={"game_id", "owner_participates", "invitees"}))
 
 
 class Draft(StatesGroup):
     courts = State()
     custom_courts = State()
     capacity = State()
-    assembled = State()
+    owner_participates = State()
+    participants = State()
     level = State()
     custom_level = State()
     venue = State()
@@ -130,6 +137,10 @@ async def show_draft_preview(message: Message, state: FSMContext, timezone: Zone
     draft = GameDraft.model_validate(data)
     await state.set_state(Draft.confirm)
     comment_label = "💬 Изменить комментарий" if draft.comment else "💬 Добавить комментарий"
+    names = ", ".join(player.name for player in draft.invitees) or "пока никого"
+    await message.answer(f"Ты {'участвуешь' if draft.owner_participates else 'не участвуешь'} в игре.\n"
+                         f"Пригласим после публикации: {names}.\n"
+                         "В состав войдут только принявшие приглашение. Новые заявки подтверждаешь ты.")
     await message.answer(announcement(draft.preview(owner_id), timezone), reply_markup=kb(
         (("Опубликовать", f"pub:{draft.game_id}"),),
         (("✏️ Изменить название", "draft:title"),),
@@ -202,25 +213,56 @@ def make_creation_router() -> Router:
             await q.answer("Выбери состав от 2 до 24 человек.", show_alert=True)
             return
         await consume_button(q)
-        await state.update_data(capacity=capacity)
-        await state.set_state(Draft.assembled)
-        await q.message.answer("Сколько участников уже зарегистрировано, включая тебя?",
-                               reply_markup=number_keyboard("assembled", 1, capacity - 1))
+        await state.update_data(capacity=capacity, owner_participates=True, invitees=[])
+        await state.set_state(Draft.owner_participates)
+        await q.message.answer("Ты тоже играешь? По умолчанию ты в составе.", reply_markup=kb(
+            (("Я участвую ✅", "owner_play:yes"),),
+            (("Я не участвую", "owner_play:no"),),
+            (("Отменить черновик", "abort"),),
+        ))
 
-    @router.callback_query(Draft.assembled, F.data.regexp(r"^assembled:\d{1,2}$"))
-    async def assembled_choice(q: CallbackQuery, state: FSMContext):
-        assembled = int(q.data.split(":")[1])
-        data = await state.get_data()
-        if not 1 <= assembled < data["capacity"]:
-            await q.answer("Для добора должно остаться свободное место.", show_alert=True)
-            return
+    @router.callback_query(Draft.owner_participates, F.data.in_({"owner_play:yes", "owner_play:no"}))
+    async def owner_choice(q: CallbackQuery, state: FSMContext):
         await consume_button(q)
-        await state.update_data(assembled=assembled)
+        await state.update_data(owner_participates=q.data == "owner_play:yes")
+        await state.set_state(Draft.participants)
+        await ask_player_selection(q.message, state)
+
+    @router.message(Draft.participants, F.users_shared)
+    async def draft_players(m: Message, state: FSMContext):
+        data = await state.get_data()
+        if m.users_shared.request_id != data.get("player_request_id"):
+            await m.answer("Этот выбор устарел. Нажми текущую кнопку выбора участников.")
+            return
+        players = {p["user_id"]: Player.model_validate(p) for p in data["invitees"]}
+        try:
+            selection = selected_players(m.users_shared)
+        except ValueError:
+            await m.answer("Не удалось прочитать участников. Выбери до 10 людей кнопкой Telegram.")
+            return
+        for player in selection:
+            if player.user_id != m.from_user.id:
+                players[player.user_id] = player
+        if len(players) + int(data["owner_participates"]) > data["capacity"]:
+            await m.answer("Выбрано больше людей, чем мест. Выбери меньше участников.")
+            return
+        await state.update_data(invitees=[p.model_dump() for p in players.values()])
+        await m.answer("Пригласим: " + ", ".join(p.name for p in players.values()))
+        await ask_player_selection(m, state)
+
+    @router.message(Draft.participants, F.text == "Очистить список приглашений")
+    async def clear_players(m: Message, state: FSMContext):
+        await state.update_data(invitees=[])
+        await ask_player_selection(m, state)
+
+    @router.message(Draft.participants, F.text == "Продолжить")
+    async def players_done(m: Message, state: FSMContext):
+        await m.answer("Участники выбраны. Приглашения отправятся после публикации.", reply_markup=ReplyKeyboardRemove())
         await state.set_state(Draft.level)
         choices = [(label, f"level:{index}") for index, label in enumerate(LEVELS)]
         rows = [tuple(choices[index:index + 2]) for index in range(0, len(choices), 2)]
         rows.extend([(("Свой вариант", "level:custom"),), (("Отменить черновик", "abort"),)])
-        await q.message.answer("Какой уровень ищем?", reply_markup=kb(*rows))
+        await m.answer("Какой уровень ищем?", reply_markup=kb(*rows))
 
     @router.callback_query(Draft.level, F.data == "level:custom")
     async def custom_level(q: CallbackQuery, state: FSMContext):
@@ -465,7 +507,8 @@ def make_creation_router() -> Router:
             await q.answer("Черновик неполный. Создай игру заново.", show_alert=True)
             return
         result, count = await asyncio.to_thread(
-            repo.create, **draft.model_dump(), owner_id=q.from_user.id, now=int(time.time()),
+            repo.create, **draft.model_dump(exclude={"invitees"}), invitees=draft.invitees,
+            owner_id=q.from_user.id, now=int(time.time()),
         )
         await q.answer()
         if result == "created":

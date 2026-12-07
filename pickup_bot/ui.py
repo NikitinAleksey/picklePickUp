@@ -16,6 +16,7 @@ from .creation import close_draft, make_creation_router
 from .domain import DEFAULT_GAME_TITLE
 from .feedback import FeedbackForm, cancel_feedback, make_feedback_router
 from .game_edits import make_game_edit_router
+from .participants import make_participants_router, show_invitation
 from .keyboards import BACK, HOME, kb
 from .repository import SQLiteRepository
 from .venue_names import VenueNameResolver, enrich_game_venues
@@ -38,6 +39,8 @@ def make_router():
         arg = command.args or ""
         if arg.startswith("g_") and GAME_ID.fullmatch(arg[2:]):
             await send_game_card(m, arg[2:], m.from_user.id, repo, timezone, venue_resolver)
+        elif re.fullmatch(r"i_\d{1,19}", arg) and 0 < int(arg[2:]) < 2**63:
+            await show_invitation(m, int(arg[2:]), m.from_user.id, repo, timezone, venue_resolver)
         else:
             await m.answer("Подберём недостающих игроков на пиклбол.", reply_markup=HOME)
 
@@ -96,7 +99,7 @@ def make_router():
             (("🏓 Я участвую", "mine:participant:0"),), BACK,
         ))
 
-    @private.callback_query(F.data.regexp(r"^mine:(organizer|participant):\d{1,6}$"))
+    @private.callback_query(F.data.regexp(r"^mine:(organizer|participant|pending):\d{1,6}$"))
     async def my_games(q: CallbackQuery, repo: SQLiteRepository, timezone: ZoneInfo,
                        venue_resolver: VenueNameResolver | None):
         await q.answer()
@@ -116,7 +119,8 @@ def make_router():
             navigation.append(("Далее →", f"mine:{role}:{offset + 8}"))
         if navigation:
             rows.append(tuple(navigation))
-        title = "Игры, которые я организую:" if role == "organizer" else "Игры, где я участник:"
+        title = {"organizer": "Игры, которые я организую:", "participant": "Игры, где я участник:",
+                 "pending": "Заявки и приглашения, ожидающие ответа:"}[role]
         await q.message.answer(title if games else title + "\nЗдесь пока пусто.",
                                reply_markup=kb(*rows, BACK))
 
@@ -150,11 +154,15 @@ def make_router():
                 "full": "Места закончились.", "closed": "Запись закрыта.",
                 "owner": "Организатор уже в составе.", "not_joined": "Ты не был записан.",
                 "missing": "Заявка не найдена.",
+                "requested": "Заявка отправлена организатору. Дождись подтверждения.",
+                "invited": "У тебя уже есть приглашение — прими его в карточке игры.",
+                "withdrawn": "Заявка отозвана.",
             }
             await q.answer(messages[status], show_alert=True)
         await send_game_card(q.message, game_id, user.id, repo, timezone, venue_resolver)
 
     private.include_router(make_creation_router())
+    private.include_router(make_participants_router())
     private.include_router(make_game_edit_router())
     private.include_router(make_feedback_router())
     fallback = Router()

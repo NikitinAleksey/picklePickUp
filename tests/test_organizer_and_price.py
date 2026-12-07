@@ -45,7 +45,7 @@ class OrganizerAndPriceTests(BotFlowCase):
             posted = self.sent(chat_id)[-1][0]
             self.assertIn("Организатор: Алексей", posted.text)
             self.assertIn(price, posted.text)
-            self.assertEqual(posted.reply_markup.inline_keyboard[0][0].text, "Записаться")
+            self.assertEqual(posted.reply_markup.inline_keyboard[0][0].text, "Подать заявку")
 
     async def test_registered_player_can_open_correct_organizer_without_username(self):
         self.repo.enable(-100, 0)
@@ -54,6 +54,8 @@ class OrganizerAndPriceTests(BotFlowCase):
         await self.feed(callback=f"view:{game.id}", uid=99)
         self.assertEqual(self.contact_buttons(99), [])
         await self.feed(callback=f"join:{game.id}", uid=99)
+        self.approve_request(game.id, 99)
+        await self.feed(callback=f"view:{game.id}", uid=99)
         self.assertEqual(len(self.contact_buttons(99)), 1)
         self.assertEqual(self.contact_buttons(99)[0].url, f"tg://user?id={OWNER}")
         self.assertIn("Ты участник", self.card(99).text)
@@ -71,6 +73,8 @@ class OrganizerAndPriceTests(BotFlowCase):
         await self.booking()
         game, = self.repo.upcoming(int(time.time()))
         await self.feed(callback=f"join:{game.id}", uid=99)
+        self.approve_request(game.id, 99)
+        await self.feed(callback=f"view:{game.id}", uid=99)
         self.repo.cancel(game.id, OWNER, int(time.time()))
         await self.feed(callback=f"view:{game.id}", uid=99)
         self.assertEqual(self.contact_buttons(99)[0].url, f"tg://user?id={OWNER}")
@@ -85,6 +89,8 @@ class OrganizerAndPriceTests(BotFlowCase):
         self.assertIsNone(initial.owner_name)
         self.assertIsNone(initial.estimated_price)
         await self.feed(callback="join:" + "a" * 16, uid=99)
+        self.approve_request("a" * 16, 99)
+        await self.feed(callback="view:" + "a" * 16, uid=99)
         self.assertIn("Организатор Игры", self.card(99).text)
         self.assertIn("Примерная цена с человека: не указана", self.card(99).text)
         self.assertEqual(self.contact_buttons(99)[0].url, "tg://user?id=42")
@@ -101,6 +107,8 @@ class OrganizerAndPriceTests(BotFlowCase):
                          level="3.0", venue="Известный корт", starts_at=now + 3600, now=now)
         self.transport.fail_profiles = True
         await self.feed(callback="join:" + "a" * 16, uid=99)
+        self.approve_request("a" * 16, 99)
+        await self.feed(callback="view:" + "a" * 16, uid=99)
         self.assertEqual(self.repo.get("a" * 16).joined, 1)
         self.assertIsNone(self.repo.get("a" * 16).owner_name)
         self.assertEqual(self.contact_buttons(99)[0].url, "tg://user?id=42")
@@ -111,6 +119,8 @@ class OrganizerAndPriceTests(BotFlowCase):
         game, = self.repo.upcoming(int(time.time()))
         self.assertIn("0 VND", announcement(game, TZ))
         await self.feed(callback=f"join:{game.id}", uid=99)
+        self.approve_request(game.id, 99)
+        await self.feed(callback=f"view:{game.id}", uid=99)
         text = self.card(99).text
         self.assertIn("&lt;Host &amp; Co&gt;", text)
         self.assertIn("&lt;оплата не нужна&gt;", text)

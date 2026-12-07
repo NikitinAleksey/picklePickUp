@@ -1,15 +1,17 @@
 import sqlite3
+import time
 from contextlib import contextmanager, closing
 from pathlib import Path
 from typing import Literal
 
 from .domain import (
-    DEFAULT_GAME_TITLE, Delivery, FeedbackMessage, Game, Venue,
+    DEFAULT_GAME_TITLE, Delivery, FeedbackMessage, Game, Participation, Player, PlayerNotice, Venue,
+    ParticipationKind, PlayerNoticeKind,
     normalize_game_comment, normalize_game_title,
 )
 from .venues import normalize_maps_url, normalize_venue_name
 
-GameRole = Literal["organizer", "participant"]
+GameRole = Literal["organizer", "participant", "pending"]
 GameTextField = Literal["title", "comment"]
 
 
@@ -90,6 +92,28 @@ CREATE TABLE IF NOT EXISTS joins(
     PRIMARY KEY(game_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS joins_user ON joins(user_id);
+CREATE TABLE IF NOT EXISTS named_rosters(
+    game_id TEXT PRIMARY KEY REFERENCES games(id)
+);
+CREATE TABLE IF NOT EXISTS participation(
+    id INTEGER PRIMARY KEY,
+    game_id TEXT NOT NULL REFERENCES games(id),
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 120),
+    kind TEXT NOT NULL CHECK(kind IN ('request', 'invitation')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'declined', 'withdrawn'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS participation_pending ON participation(game_id, user_id) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS player_notices(
+    id INTEGER PRIMARY KEY,
+    participation_id INTEGER NOT NULL REFERENCES participation(id),
+    kind TEXT NOT NULL,
+    recipient_id INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_try INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(participation_id, kind)
+);
 CREATE TABLE IF NOT EXISTS targets(
     chat_id INTEGER NOT NULL,
     topic_id INTEGER NOT NULL,
@@ -110,10 +134,14 @@ CREATE TABLE IF NOT EXISTS deliveries(
 """
 # The venue column contains either a URL or a name followed by a newline and URL.
 GAME_SELECT = """
-SELECT g.*, s.courts, s.ends_at, COALESCE(v.name, n.name) AS venue_name,
+SELECT g.id, g.owner_id, CASE WHEN r.game_id IS NULL THEN g.assembled ELSE 0 END AS assembled,
+       g.capacity, g.level, g.venue, g.starts_at, g.status, g.revision,
+       (r.game_id IS NOT NULL) AS named_roster,
+       s.courts, s.ends_at, COALESCE(v.name, n.name) AS venue_name,
        o.name AS owner_name, p.price AS estimated_price, d.title, d.comment,
        (SELECT COUNT(*) FROM joins j WHERE j.game_id=g.id) AS joined
 FROM games g LEFT JOIN game_schedule s ON s.game_id=g.id
+LEFT JOIN named_rosters r ON r.game_id=g.id
 LEFT JOIN venue_names n ON n.url=substr(g.venue, instr(g.venue, char(10)) + 1)
 LEFT JOIN venues v ON v.url=substr(g.venue, instr(g.venue, char(10)) + 1)
 LEFT JOIN organizers o ON o.user_id=g.owner_id
@@ -126,6 +154,7 @@ def _game_from_row(row: sqlite3.Row) -> Game:
     fields = {key: row[key] for key in Game.__dataclass_fields__}
     if fields["title"] is None:
         fields["title"] = DEFAULT_GAME_TITLE
+    fields["named_roster"] = bool(fields["named_roster"])
     return Game(**fields)
 
 
@@ -186,12 +215,25 @@ class SQLiteRepository:
                 "WHERE chat_id=? AND disabled=0", (chat_id,)
             )
 
-    def create(self, *, game_id, owner_id, assembled, capacity, level, venue, starts_at, now,
+    def create(self, *, game_id, owner_id, assembled=None, capacity, level, venue, starts_at, now,
                courts: int | None = None, ends_at: int | None = None, owner_name: str | None = None,
-               estimated_price: str | None = None, title: str = DEFAULT_GAME_TITLE, comment: str | None = None):
+               estimated_price: str | None = None, title: str = DEFAULT_GAME_TITLE, comment: str | None = None,
+               owner_participates: bool | None = None, invitees: list[Player] | None = None):
         title = normalize_game_title(title)
         comment = normalize_game_comment(comment)
-        if not 1 <= assembled < capacity <= 24:
+        named_roster = owner_participates is not None
+        if named_roster:
+            # Old installations enforce assembled >= 1. For named rosters this column
+            # is a storage placeholder; GAME_SELECT counts actual members from joins.
+            assembled = 1
+        invitees = invitees or []
+        if invitees and not named_roster:
+            raise ValueError("Приглашения требуют поимённого состава.")
+        if len({p.user_id for p in invitees}) != len(invitees) or any(p.user_id == owner_id for p in invitees):
+            raise ValueError("Участники приглашений не должны повторяться или включать организатора.")
+        if len(invitees) + int(bool(owner_participates)) > capacity:
+            raise ValueError("Число приглашений превышает максимальный состав.")
+        if assembled is None or not 1 <= assembled < capacity <= 24:
             raise ValueError("Нужно свободное место; максимальный состав — от 2 до 24 человек.")
         if courts is not None or ends_at is not None:
             if courts is None or courts < 1 or ends_at is None:
@@ -227,6 +269,12 @@ class SQLiteRepository:
             if estimated_price is not None:
                 conn.execute("INSERT INTO game_prices VALUES (?,?)", (game_id, estimated_price))
             conn.execute("INSERT INTO game_descriptions VALUES (?,?,?)", (game_id, title, comment))
+            if named_roster:
+                conn.execute("INSERT INTO named_rosters VALUES (?)", (game_id,))
+                if owner_participates:
+                    conn.execute("INSERT INTO joins VALUES (?,?,?)", (game_id, owner_id, owner_name or "Организатор"))
+                for player in invitees:
+                    self._add_participation(conn, game_id, player, "invitation", player.user_id)
             conn.executemany(
                 "INSERT INTO deliveries(game_id, chat_id, topic_id) VALUES(?,?,?)",
                 [(game_id, row["chat_id"], row["topic_id"]) for row in targets],
@@ -377,11 +425,13 @@ class SQLiteRepository:
             conn.execute("UPDATE feedback SET next_try=?, attempts=attempts+1 WHERE id=?", (next_try, feedback_id))
 
     def membership(self, game_id, user_id, name, joining, now):
+        player = Player(user_id=user_id, name=name)
         with self._write() as conn:
             game = self._game(conn, game_id)
             if not game:
                 return "missing", None
-            if user_id == game.owner_id:
+            owner = user_id == game.owner_id
+            if owner and not game.named_roster:
                 return "owner", game
             if game.status != "active" or game.starts_at <= now:
                 return "closed", game
@@ -391,15 +441,132 @@ class SQLiteRepository:
             if joining:
                 if present:
                     return "already", game
+                pending = conn.execute(
+                    "SELECT kind FROM participation WHERE game_id=? AND user_id=? AND status='pending'",
+                    (game_id, user_id),
+                ).fetchone()
+                if pending:
+                    return ("requested" if pending[0] == "request" else "invited"), game
                 if not game.open:
                     return "full", game
-                conn.execute("INSERT INTO joins VALUES (?, ?, ?)", (game_id, user_id, name))
+                if not owner:
+                    self._add_participation(conn, game_id, player, "request", game.owner_id)
+                    return "requested", game
+                conn.execute("INSERT INTO joins VALUES (?, ?, ?)", (game_id, user_id, player.name))
             else:
+                withdrawn = conn.execute("UPDATE participation SET status='withdrawn' "
+                                         "WHERE game_id=? AND user_id=? AND status='pending'", (game_id, user_id))
                 if not present:
-                    return "not_joined", game
+                    return ("withdrawn" if withdrawn.rowcount else "not_joined"), game
                 conn.execute("DELETE FROM joins WHERE game_id=? AND user_id=?", (game_id, user_id))
             self._revise(conn, game_id)
             return ("joined" if joining else "left"), self._game(conn, game_id)
+
+    @staticmethod
+    def _queue_player_notice(conn, participation_id: int, kind: PlayerNoticeKind, recipient_id: int) -> None:
+        conn.execute("INSERT OR IGNORE INTO player_notices(participation_id, kind, recipient_id) VALUES (?,?,?)",
+                     (participation_id, kind, recipient_id))
+
+    @classmethod
+    def _add_participation(cls, conn, game_id: str, player: Player, kind: ParticipationKind, recipient_id: int) -> None:
+        row = conn.execute("INSERT INTO participation(game_id, user_id, name, kind) VALUES (?,?,?,?)",
+                           (game_id, player.user_id, player.name, kind))
+        cls._queue_player_notice(conn, row.lastrowid, kind, recipient_id)
+
+    def participation(self, participation_id: int) -> Participation | None:
+        with closing(self._open()) as conn:
+            row = conn.execute("SELECT * FROM participation WHERE id=?", (participation_id,)).fetchone()
+            return Participation(**dict(row)) if row else None
+
+    def is_latest_participation(self, item: Participation) -> bool:
+        with closing(self._open()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM participation WHERE game_id=? AND user_id=? AND id>? LIMIT 1",
+                (item.game_id, item.user_id, item.id),
+            ).fetchone() is None
+
+    def pending_participants(self, game_id: str, viewer_id: int) -> list[Participation]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                "SELECT p.* FROM participation p JOIN games g ON g.id=p.game_id "
+                "WHERE p.game_id=? AND p.status='pending' AND (g.owner_id=? OR p.user_id=?) ORDER BY p.id",
+                (game_id, viewer_id, viewer_id),
+            )
+            return [Participation(**dict(row)) for row in rows]
+
+    def invite(self, game_id: str, owner_id: int, players: list[Player], now: int) -> str:
+        if not 1 <= len(players) <= 10:
+            raise ValueError("Выбери от 1 до 10 участников за один раз.")
+        with self._write() as conn:
+            game = self._game(conn, game_id)
+            if game is None or game.owner_id != owner_id:
+                return "forbidden"
+            if game.status != "active" or game.starts_at <= now:
+                return "closed"
+            if not game.open:
+                return "full"
+            count = 0
+            for player in players:
+                if player.user_id == owner_id:
+                    continue
+                if conn.execute("SELECT 1 FROM joins WHERE game_id=? AND user_id=?",
+                                (game_id, player.user_id)).fetchone():
+                    continue
+                if conn.execute("SELECT 1 FROM participation WHERE game_id=? AND user_id=? AND status='pending'",
+                                (game_id, player.user_id)).fetchone():
+                    continue
+                self._add_participation(conn, game_id, player, "invitation", player.user_id)
+                count += 1
+            return "invited" if count else "unchanged"
+
+    def decide_participation(self, participation_id: int, actor_id: int, accept: bool, now: int) -> str:
+        with self._write() as conn:
+            row = conn.execute("SELECT * FROM participation WHERE id=?", (participation_id,)).fetchone()
+            if row is None:
+                return "missing"
+            item = Participation(**dict(row))
+            game = self._game(conn, item.game_id)
+            decision_maker = game.owner_id if item.kind == "request" else item.user_id
+            if actor_id != decision_maker:
+                return "forbidden"
+            if item.status != "pending":
+                return "processed"
+            if game.status != "active" or game.starts_at <= now:
+                return "closed"
+            if accept:
+                if not game.open:
+                    return "full"
+                conn.execute("INSERT INTO joins VALUES (?,?,?)", (game.id, item.user_id, item.name))
+                self._revise(conn, game.id)
+            status = "accepted" if accept else "declined"
+            conn.execute("UPDATE participation SET status=? WHERE id=?", (status, item.id))
+            recipient = item.user_id if item.kind == "request" else game.owner_id
+            self._queue_player_notice(conn, item.id, status, recipient)
+            return status
+
+    def pending_player_notices(self, now: int) -> list[PlayerNotice]:
+        with closing(self._open()) as conn:
+            rows = conn.execute(
+                "SELECT id, participation_id, kind, recipient_id, attempts FROM player_notices "
+                "WHERE done=0 AND next_try<=? ORDER BY id LIMIT 20", (now,),
+            )
+            return [PlayerNotice(**dict(row)) for row in rows]
+
+    def finish_player_notice(self, notice_id: int) -> None:
+        with self._write() as conn:
+            conn.execute("UPDATE player_notices SET done=1 WHERE id=?", (notice_id,))
+
+    def retry_player_notice(self, notice_id: int, next_try: int) -> None:
+        with self._write() as conn:
+            conn.execute("UPDATE player_notices SET next_try=?, attempts=attempts+1 WHERE id=?", (next_try, notice_id))
+
+    def invitation_unreachable(self, notice: PlayerNotice) -> None:
+        with self._write() as conn:
+            row = conn.execute("SELECT g.owner_id FROM participation p JOIN games g ON g.id=p.game_id WHERE p.id=?",
+                               (notice.participation_id,)).fetchone()
+            conn.execute("UPDATE player_notices SET done=1 WHERE id=?", (notice.id,))
+            if row:
+                self._queue_player_notice(conn, notice.participation_id, "share_invitation", row[0])
 
     @staticmethod
     def _revise(conn, game_id):
@@ -430,6 +597,10 @@ class SQLiteRepository:
             condition = ("g.owner_id<>? AND EXISTS("
                          "SELECT 1 FROM joins j WHERE j.game_id=g.id AND j.user_id=?)")
             parameters = (user_id, user_id, limit, offset)
+        elif role == "pending":
+            condition = ("g.status='active' AND g.starts_at>? AND EXISTS(SELECT 1 FROM participation p "
+                         "WHERE p.game_id=g.id AND p.user_id=? AND p.status='pending')")
+            parameters = (int(time.time()), user_id, limit, offset)
         else:
             raise ValueError("Неизвестная роль в игре.")
         with closing(self._open()) as conn:

@@ -1,8 +1,38 @@
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 DEFAULT_GAME_TITLE = "Добор игроков"
+ParticipationKind = Literal["request", "invitation"]
+ParticipationStatus = Literal["pending", "accepted", "declined", "withdrawn"]
+PlayerNoticeKind = Literal["request", "invitation", "accepted", "declined", "share_invitation"]
+
+
+class Player(BaseModel):
+    user_id: int = Field(gt=0, le=2**52, description="Числовой идентификатор выбранного пользователя Telegram.")
+    name: str = Field(min_length=1, max_length=120, description="Имя участника из Telegram, до 120 символов.")
+
+
+@dataclass(frozen=True, slots=True)
+class Participation:
+    id: int
+    game_id: str
+    user_id: int
+    name: str
+    kind: ParticipationKind
+    status: ParticipationStatus
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerNotice:
+    id: int
+    participation_id: int
+    kind: PlayerNoticeKind
+    recipient_id: int
+    attempts: int
 
 
 def normalize_game_title(value: str) -> str:
@@ -40,6 +70,7 @@ class Game:
     estimated_price: str | None = None
     title: str = DEFAULT_GAME_TITLE
     comment: str | None = None
+    named_roster: bool = False
 
     @property
     def venue_url(self) -> str | None:
@@ -133,5 +164,6 @@ def announcement(game: Game, tz: ZoneInfo) -> str:
         f"📅 {start}\n📍 {game.venue_display}\n"
         f"{courts}Уровень: {game.level}\n{organizer}"
         f"Примерная цена с человека: {price}\n"
-        f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}{comment}"
+        f"Состав: {game.assembled + game.joined}/{game.capacity}\n\n{status}\n"
+        f"Заявку подтверждает организатор.{comment}"
     )
